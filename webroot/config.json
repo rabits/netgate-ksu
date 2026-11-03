@@ -1,0 +1,6 @@
+{
+  "title": "NetGate Firewall",
+  "icon": "icon.svg",
+  "windowResize": "auto",
+  "exitConfirm": false
+}

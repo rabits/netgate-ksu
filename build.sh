@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# build.sh — netgate-ksu: compile BPF object, daemon, patched netd, module zip.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+NDK=${NDK:-/opt/android/sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64}
+CC="$NDK/bin/clang"
+SYS=$NDK/sysroot
+ANDROID_API=${ANDROID_API:-33}
+OUT=out
+BPF_INC="-I bpf -I $SYS/usr/include/aarch64-linux-android"
+ROM_NETD=${ROM_NETD:-../../UNPACKED_ROM_V5_9.0.1.160/system/system/system/bin/netd}
+
+mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot"
+
+echo "== bpf object =="
+"$CC" --target=bpfel -D__BPF__ --sysroot="$SYS" -O2 -Wall -Werror \
+	-c bpf/netgate.bpf.c -o "$OUT/bpf/netgate.bpf.o" $BPF_INC
+"$CC" --target=bpfel -D__BPF__ --sysroot="$SYS" -O2 -Wall -Werror \
+	-c bpf/netgate_obs.bpf.c -o "$OUT/bpf/netgate_obs.bpf.o" $BPF_INC
+
+echo "== netgated (static aarch64) =="
+SRC="src/main.c src/util.c src/json.c src/bp.c src/dns.c src/pol.c src/mon.c src/fw.c src/radio.c src/api.c"
+"$CC" --target=aarch64-linux-android$ANDROID_API --sysroot="$SYS" \
+	-O2 -Wall -Wextra -Wno-unused-parameter -static \
+	-Isrc -Ibpf $SRC -o "$OUT/bin/netgated"
+"$NDK/bin/llvm-strip" "$OUT/bin/netgated"
+
+echo "== patched netd =="
+python3 tools/patch_netd.py "$ROM_NETD" "$OUT/system/bin/netd"
+
+echo "== stage module =="
+cp module.prop customize.sh service.sh autostart.sh action.sh uninstall.sh "$OUT/"
+cp scripts/*.sh "$OUT/scripts/"
+cp config/*.json config/*.sh config/*.conf "$OUT/config/" 2>/dev/null || true
+cp webroot/* "$OUT/webroot/"
+python3 pack_zip.py
+
+echo "done: $OUT/netgate-ksu.zip"

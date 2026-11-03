@@ -1,0 +1,58 @@
+#!/system/bin/sh
+# Bring the firewall up: force radios off first, then start netgated, wait
+# for it to report ready. Zero-egress-window ordering per design.
+
+set -eu
+
+MODDIR="${MODDIR:-$(cd "${0%/*}/.." && pwd)}"
+# shellcheck source=common.sh
+. "$MODDIR/scripts/common.sh"
+load_module_conf
+
+RUNDIR=/data/adb/netgate_ksu
+mkdir -p "$RUNDIR"
+chmod 700 "$RUNDIR"
+[ -f "$RUNDIR/policy.json" ] || cp "$MODDIR/config/policy.json" "$RUNDIR/policy.json"
+
+# 1) Radios off + relight suppressors (runtime writes; bind layer protects /data)
+ng_log "forcing airplane mode + radios off (pre-firewall)"
+cmd connectivity airplane-mode enable 2>/dev/null ||
+  settings put global airplane_mode_on 1 2>/dev/null || true
+svc wifi disable 2>/dev/null || true
+svc data disable 2>/dev/null || true
+settings put global captive_portal_mode 0 2>/dev/null || true
+RESETPROP=$(find_resetprop || true)
+if [ -n "${RESETPROP:-}" ]; then
+  "$RESETPROP" persist.sys.predns false 2>/dev/null || true
+  [ "${FORCE_IMS_DISABLE:-1}" = "1" ] && "$RESETPROP" persist.vendor.ims.disable 1 2>/dev/null || true
+fi
+
+# 2) Stop any previous instance
+if daemon_running; then
+  pid=$(cat "$RUNDIR/netgated.pid" 2>/dev/null || true)
+  ng_log "stopping old netgated pid=$pid"
+  kill "$pid" 2>/dev/null || true
+  sleep 1
+fi
+
+# 3) Start daemon (it installs BPF + iptables BEFORE anything can talk)
+nohup "$MODDIR/bin/netgated" serve \
+  --bpf "$MODDIR/bpf/netgate.bpf.o" \
+  --bpf2 "$MODDIR/bpf/netgate_obs.bpf.o" \
+  --policy "$RUNDIR/policy.json" \
+  --desired "$RUNDIR/desired.json" \
+  >>"$RUNDIR/netgated.out" 2>&1 &
+
+# 4) Wait for readiness (mode visible via ctl)
+i=0
+while [ "$i" -lt 30 ]; do
+  if ctl status | grep -q '"ok":true'; then
+    ng_log "netgated ready"
+    exit 0
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+
+ng_err "netgated did not become ready; check $RUNDIR/netgated.out"
+exit 1

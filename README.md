@@ -1,0 +1,83 @@
+# NetGate (netgate-ksu) — default-deny personal firewall for Honor Magic V5
+
+KernelSU/APatch module for MagicOS 9.0.1.160 (MBH-N49, SM8750). Boots into
+airplane mode, keeps runtime `/data` writes off the real settings/prop files,
+and enforces a per-app + per-destination firewall with **eBPF as the
+authoritative layer** plus an iptables (`DD` chain) fail-closed net. Loaded by
+BakaSU after GhostLock late-load (`autostart.sh`), or manually via Module
+Action → Start.
+
+## Data-flow guarantee
+
+```
+app connect/sendto/egress
+  ├─ cgroup/connect4|6, sendmsg4|6   hook: policy, DNS→127.0.0.1:53 redirect,
+  │                                  EPERM feedback, monitor events   [BPF #1]
+  └─ cgroup/egress                   per-packet decision by SOCKET uid,
+                                     mark 0x4Exxxxxx on allow, DNS
+                                     src-port→uid attribution         [BPF #2]
+netfilter OUTPUT
+  ├─ DD anchor (jump, inserted before netd chains, re-inserted by watchdog)
+  └─ DD chain: lo | established | mark | sys rules | DROP              [net]
+netgated (this module's daemon)
+  ├─ DNS gate on 127.0.0.1/:1:53 (udp+tcp): per-query policy, learning,
+  │  upstream forwarding (exempt via socket cookie)
+  ├─ API: unix socket /data/adb/netgate_ksu/api.sock (netgated ctl)
+  │  and HTTP 127.0.0.1:50240/api/<method>?t=<token> (WebUI)
+  └─ watchdog: re-attach, rebuild DD, PANIC→airplane-on after 3 failures
+```
+
+Anything the BPF layers don't explicitly allow dies at `DD -j DROP` or the
+egress return-0. Modem-side stacks (IMS/OMA-DM) never traverse the HLOS.
+
+## Airplane persistence
+
+`scripts/mount_netgate.sh` bind-mounts tmpfs over
+`/data/property/persistent_properties` and the settings XMLs *before* the
+framework starts writing, so the real `/data` keeps saying "airplane on" no
+matter what happens during the session. A runtime crash/reboot therefore
+lands back in airplane mode. `restore_network.sh` (post-boot) drops the binds
+after verifying the on-disk baselines are untouched.
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `bin/netgated` | daemon (static, aarch64) — loader, gate, API, watchdog |
+| `bpf/netgate.bpf.o` | enforcement: connect4/6 + sendmsg4/6 sock_addr hooks |
+| `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress |
+| `system/bin/netd` | patched netd (same-length `%s`→`%%s` nullify of its iptables jump so the DD anchor survives `iptablesRestore`; built by `tools/patch_netd.py`, verified byte-identical size) |
+| `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams) |
+| `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
+| `webroot/` | KernelSU WebUI (status, apps, rules, live monitor, prompts, stats) |
+| `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
+| `action.sh` / `service.sh` / `autostart.sh` | lifecycle |
+
+## Build & install
+
+```sh
+./build.sh                # clang → BPF objects + netgated + patched netd + zip
+# flash out/netgate-ksu.zip via KernelSU/SukiSU, reboot, let GhostLock+BakaSU
+# run autostart.sh, then open the module's WebUI.
+```
+
+`build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...` and the unpacked ROM
+(`ROM_NETD=...` env to override the source netd path).
+
+## Device smoke checklist (adb, runtime root)
+
+```sh
+adb shell su -c '/data/adb/netgate_ksu/bin/netgated ctl status'
+adb shell su -c 'iptables -S OUTPUT | head -2'        # first jump: -A OUTPUT -j DD
+adb shell su -c 'ls /sys/fs/bpf/netgate'               # pinned maps + progs
+adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgated
+```
+
+## Known coverage limits (v1)
+
+* Kernel-originated traffic without a socket (e.g. some IPv6 ND) is covered
+  only by the `DD` sys-rules, not by eBPF.
+* Modem firmware stacks (IMS/VoLTE SIP, OMA-DM, CBS/FOTA) bypass the HLOS
+  network stack entirely.
+* Honor's `honorshare_*` ACCEPT chains sit after the DD anchor; LAN-only by
+  construction (REPORT §1) but re-verify with `scripts/status.sh` after OTAs.

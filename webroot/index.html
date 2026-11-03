@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>NetGate Firewall</title>
+<link rel="stylesheet" href="style.css"/>
+</head>
+<body>
+<header>
+  <h1>🛡 NetGate</h1>
+  <div class="sub">default-deny eBPF firewall · Honor Magic V5</div>
+  <div id="globalBadges"></div>
+</header>
+
+<nav>
+  <button data-tab="status" class="on">Status</button>
+  <button data-tab="monitor">Monitor</button>
+  <button data-tab="apps">Apps</button>
+  <button data-tab="settings">Settings</button>
+</nav>
+
+<main>
+  <section id="tab-status" class="on">
+    <div class="card" id="statusCard"><div class="muted">loading…</div></div>
+    <div class="card">
+      <div class="row"><div>Firewall mode</div>
+        <span>
+          <button id="btnEnforce">Enforce</button>
+          <button id="btnMonitor">Monitor</button>
+        </span>
+      </div>
+      <div class="row"><div>Radio restore</div>
+        <span>
+          <button id="btnApOn">Airplane on</button>
+          <button id="btnWifiToggle">WiFi</button>
+          <button id="btnDataToggle">LTE</button>
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-monitor">
+    <div class="card">
+      <div class="row">
+        <div>Live attempts <span id="monCount" class="muted"></span></div>
+        <span>
+          <button id="btnMonPause">Pause</button>
+          <button id="btnMonClear" class="sec">Clear</button>
+        </span>
+      </div>
+      <div class="muted tip">Denies appear here instantly. One-tap rules go below each row: allow the whole app, or only this destination.</div>
+    </div>
+    <div id="monList"></div>
+    <div class="card" id="promptCard">
+      <div class="row"><div>Pending prompts</div><button id="btnPromptRefresh" class="sec">Refresh</button></div>
+      <div id="promptList" class="muted">none</div>
+    </div>
+    <div class="card"><div class="row"><div>Per-uid counters</div></div><div id="statsList" class="mono small"></div></div>
+  </section>
+
+  <section id="tab-apps">
+    <div class="card">
+      <input id="appSearch" placeholder="filter packages…" autocomplete="off"/>
+      <button id="btnRescan" class="sec">Rescan</button>
+    </div>
+    <div id="appList"></div>
+  </section>
+
+  <section id="tab-settings">
+    <div class="card">
+      <div class="row"><div>Default for apps without rules</div>
+        <select id="selDefault">
+          <option value="deny">deny</option>
+          <option value="ask">ask</option>
+          <option value="allow">allow</option>
+        </select>
+      </div>
+      <div class="row"><div>Upstream DNS (comma separated)</div></div>
+      <input id="inUpstream" placeholder="223.5.5.5, 8.8.8.8"/>
+      <div class="row"><div>Prompt hold timeout (ms)</div><input id="inTimeout" size="7"/></div>
+      <button id="btnSaveCfg">Save + apply</button>
+    </div>
+    <div class="card">
+      <div class="row"><div>Module flags</div></div>
+      <div id="confFlags" class="small"></div>
+    </div>
+    <div class="card"><div class="row"><div>Daemon log (tail)</div><button id="btnLog" class="sec">Load</button></div>
+      <pre id="logOut" class="mono small"></pre></div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>

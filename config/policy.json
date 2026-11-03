@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "mode": "enforce",
+  "default": "deny",
+  "prompt_timeout_ms": 15000,
+  "on_timeout_allow": false,
+  "cache_ttl_floor": 120,
+  "upstream_dns": ["223.5.5.5", "8.8.8.8"],
+  "apps": [
+    {
+      "pkg": "system",
+      "action": "deny",
+      "label": "system/global host rules",
+      "hosts": [
+        { "host": "connectivitycheck.gstatic.com", "action": "allow" },
+        { "host": "connectivitycheck.platform.hihonorcloud.com", "action": "allow" },
+        { "host": "time.android.com", "action": "allow" }
+      ]
+    }
+  ],
+  "ip_rules": []
+}
