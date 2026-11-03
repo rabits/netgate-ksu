@@ -17,7 +17,11 @@ NETWORK_ON=0
 WIFI=0
 MOBILE=0
 if [ -f "$DESIRED" ]; then
-  grep -q '"network_on":true' "$DESIRED" && NETWORK_ON=1 || true
+  case "$(cat "$DESIRED")" in
+    *'"network_on":true'*)  NETWORK_ON=1 ;;
+    *'"network_on":false'*) NETWORK_ON=0 ;;
+    *) ng_err "desired.json malformed — defaulting to unlock"; NETWORK_ON=1 ;;
+  esac
   grep -q '"wifi":true' "$DESIRED" && WIFI=1 || true
   grep -q '"mobile":true' "$DESIRED" && MOBILE=1 || true
 else
@@ -36,24 +40,11 @@ fi
 
 if [ "$NETWORK_ON" = "1" ]; then
   ng_log "restoring pre-reboot state: airplane off (wifi=$WIFI mobile=$MOBILE)"
-  # daemon path first: service-context fds poison direct cmd/popen calls
-  ctl radio '{"what":"airplane","on":false}' >/dev/null 2>&1 || true
-  i=0
-  while [ "$(settings get global airplane_mode_on)" != "0" ] && [ "$i" -lt 10 ]; do
-    sleep 0.5; i=$((i + 1))
-  done
-  if [ "$(settings get global airplane_mode_on)" != "0" ]; then
-    cmd connectivity airplane-mode disable 2>/dev/null ||
-      settings put global airplane_mode_on 0
-    sleep 2
-  fi
-  if [ "$WIFI" = "1" ]; then
-    ctl radio '{"what":"wifi","on":true}' >/dev/null 2>&1 ||
-      svc wifi enable 2>/dev/null || true
-  fi
-  if [ "$MOBILE" = "1" ]; then
-    ctl radio '{"what":"mobile","on":true}' >/dev/null 2>&1 ||
-      svc data enable 2>/dev/null || true
+  # The daemon owns the unlock: it is the only context with a clean exec
+  # path (service-context fds poison cmd/settings) and it knows `desired`.
+  if ! ctl unlock | grep -q '"ok":true'; then
+    ng_err "daemon unlock did not converge"
+    exit 1
   fi
 else
   ng_log "desired state is airplane ON — leaving radios off"

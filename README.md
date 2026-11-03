@@ -81,3 +81,28 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
   network stack entirely.
 * Honor's `honorshare_*` ACCEPT chains sit after the DD anchor; LAN-only by
   construction (REPORT §1) but re-verify with `scripts/status.sh` after OTAs.
+
+## Boot flow (late-load root)
+
+1. Device always boots in airplane mode: real `/data` settings are bind-pinned,
+   so runtime radio changes never persist across reboot.
+2. GhostLock + BakaSU late-load starts automatically after the UI comes up;
+   the module autostart runs `service.sh`: waits for `sys.boot_completed` +
+   settle, mounts bind-pins (validated against `/proc/mounts`, not just the
+   marker), starts `netgated` (eBPF + DD mirror + DNS gate), then unlocks
+   radios to the desired state (`/data/adb/netgate_ksu/desired.json`).
+3. The unlock step runs inside the daemon (`ctl unlock`): it re-issues
+   airplane-off + wifi/mobile-enable via radio_set every 6 s for up to 40 s
+   because ConnectivityService re-asserts its boot state for a few seconds;
+   the `boot-locked` marker freezes desired-tracking until unlock converges.
+4. A bind-pin watchdog (20 s cycle) remounts if boot churn steals the pins
+   (evidence appended to /data/adb/netgate_ksu/theft.log); desired is then
+   enforced by the service pipeline, not by the remount itself.
+5. Recommended after late-load: `ksud soft-reboot` — makes the patched netd
+   (`system/bin/netd` magic-mount) the *running* binary and removes the
+   window where a boot-time netd flush could reorder our chains. The watchdog
+   covers that window either way (<=15 s repair, eBPF keeps enforcing).
+
+Note: in enforce mode connectivity *from root itself* is also governed
+(ping to the LAN gateway fails until an allow rule exists — that is the
+feature working, not a broken association).

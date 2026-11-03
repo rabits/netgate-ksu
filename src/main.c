@@ -163,6 +163,10 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		sb_puts(o, "{\"ok\":true}");
 		return 0;
 	}
+	if (!strcmp(method, "unlock")) {
+		sb_printf(o, "{\"ok\":%s}", radio_unlock_run(40, g_desired_path) == 0 ? "true" : "false");
+		return 0;
+	}
 	if (!strcmp(method, "mode")) {
 		jval *j = json_parse(body, strlen(body));
 		const char *m = j ? jstr(j, "mode") : NULL;
@@ -198,6 +202,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		const char *what = j ? jstr(j, "what") : NULL;
 		int on = j ? jbool(j, "on", -1) : -1;
 		int rc = what && on >= 0 ? radio_set(what, on) : -1;
+		if (rc == 0) radio_mark_desired(what, on); /* explicit intent wins */
 		radio_save_desired(g_desired_path);
 		if (rc == 0)
 			unlink("/data/adb/netgate_ksu/boot-locked"); /* manual = settled */
@@ -411,6 +416,8 @@ int cmd_serve(void)
 		if (now - last_sweep >= 5000) {
 			last_sweep = now;
 			pol_sweep_learn();
+			radio_bind_watch();
+			radio_reconcile(g_desired_path);
 		}
 		if (now - last_flush >= 30000) {
 			last_flush = now;

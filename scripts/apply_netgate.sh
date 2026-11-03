@@ -14,17 +14,25 @@ mkdir -p "$RUNDIR"
 chmod 700 "$RUNDIR"
 [ -f "$RUNDIR/policy.json" ] || cp "$MODDIR/config/policy.json" "$RUNDIR/policy.json"
 
-# 1) Radios off + relight suppressors (runtime writes; bind layer protects /data)
-ng_log "forcing airplane mode + radios off (pre-firewall)"
-cmd connectivity airplane-mode enable 2>/dev/null ||
+# 1) Radios off + relight suppressors (runtime writes; bind layer protects
+# /data). ONLY on first apply — a re-fire (ksud boot-completed event, repair)
+# must not clobber the unlocked radios. `cmd` is unusable from script
+# context (inherited binder fds poison it): settings/svc only.
+if ! ctl status | grep -q "\"ok\":true"; then
+  ng_log "forcing airplane mode + radios off (pre-firewall)"
   settings put global airplane_mode_on 1 2>/dev/null || true
-svc wifi disable 2>/dev/null || true
-svc data disable 2>/dev/null || true
-settings put global captive_portal_mode 0 2>/dev/null || true
-RESETPROP=$(find_resetprop || true)
-if [ -n "${RESETPROP:-}" ]; then
-  "$RESETPROP" persist.sys.predns false 2>/dev/null || true
-  [ "${FORCE_IMS_DISABLE:-1}" = "1" ] && "$RESETPROP" persist.vendor.ims.disable 1 2>/dev/null || true
+  svc wifi disable 2>/dev/null || true
+  svc data disable 2>/dev/null || true
+  settings put global captive_portal_mode 0 2>/dev/null || true
+  settings put global captive_portal_use_https 0 2>/dev/null || true
+  settings put global captive_portal_http_url "http://clients3.google.com/generate_204" 2>/dev/null || true
+  RESETPROP=$(find_resetprop || true)
+  if [ -n "${RESETPROP:-}" ]; then
+    "$RESETPROP" persist.sys.predns false 2>/dev/null || true
+    [ "${FORCE_IMS_DISABLE:-1}" = "1" ] && "$RESETPROP" persist.vendor.ims.disable 1 2>/dev/null || true
+  fi
+else
+  ng_log "firewall already serving — skipping radio force (re-apply)"
 fi
 
 # 2) Stop any previous instance

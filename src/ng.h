@@ -238,11 +238,15 @@ typedef struct {
 } radio_state;
 void radio_poll(void);                 /* refresh from settings/props */
 void radio_get(radio_state *st);
+void radio_mark_desired(const char *what, int on);
 void radio_json(sbuf *o);
 int  radio_set(const char *what, int on);  /* airplane|wifi|mobile: toggle + desired */
 void radio_save_desired(const char *path);
 void radio_load_desired(const char *path);
 int  radio_mount_status_json(sbuf *o);     /* bind markers */
+void radio_bind_watch(void);
+int  radio_unlock_run(int timeout_s, const char *desired_path);
+void radio_reconcile(const char *desired_path);
 
 /* ---------- api.c ---------- */
 int  api_start(const char *sockpath);

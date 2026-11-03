@@ -334,15 +334,10 @@ int run_sh_out(const char *cmd, char *out, size_t on)
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+/* All daemon children take the scrubbed path (clean signal mask, no
+ * inherited poisoned binder/socket fds) — see run_sh_out above. */
 int run_sh(const char *cmd)
 {
-	int rc;
-	FILE *f = popen(cmd, "r");
-	if (!f)
-		return -1;
-	char line[512];
-	while (fgets(line, sizeof line, f))
-		; /* drain */
-	rc = pclose(f);
-	return WEXITSTATUS(rc);
+	char sink[4];
+	return run_sh_out(cmd, sink, sizeof sink);
 }

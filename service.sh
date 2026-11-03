@@ -27,7 +27,15 @@ if ! wait_for_kernelsu; then
   exit 1
 fi
 
-touch /data/adb/netgate_ksu/boot-locked 2>/dev/null || true
+# The framework boot storm (vold checkpoint re-link, ConnectivityService
+# init, apexd activation) tears down fresh binds and overrides radio
+# changes. Everything below must wait for boot_completed + settle.
+i=0
+while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 30 ]; do
+  sleep 2; i=$((i + 1))
+done
+service check connectivity >/dev/null 2>&1 || sleep 5
+sleep 8
 
 if conf_is_on AUTO_MOUNT; then
   sh "$MODDIR/scripts/mount_netgate.sh" || {
@@ -51,11 +59,8 @@ else
 fi
 
 if conf_is_on AUTO_UNLOCK; then
-  if sh "$MODDIR/scripts/restore_network.sh"; then
-    rm -f /data/adb/netgate_ksu/boot-locked 2>/dev/null || true
-  else
-    ng_err "restore_network failed — desired frozen until a manual radio change"
-  fi
+  sh "$MODDIR/scripts/restore_network.sh" ||
+    ng_log "restore step incomplete — reconciler keeps retrying from its poll loop"
 else
   ng_log "AUTO_UNLOCK=0 — keeping airplane mode"
 fi

@@ -1,4 +1,10 @@
 #!/system/bin/sh
+
+# Module boot runs in ksud's private mount ns; pins must live in the init ns
+# to cover framework writes. Re-exec there if needed.
+if [ -r /proc/1/ns/mnt ] && [ "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" ]; then
+  exec nsenter -t 1 -m sh "$0" "$@"
+fi
 set -eu
 
 MODDIR="${MODDIR:-$(cd "${0%/*}/.." && pwd)}"

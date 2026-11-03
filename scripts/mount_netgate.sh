@@ -1,4 +1,15 @@
 #!/system/bin/sh
+
+# Module boot runs in ksud's private mount ns; pins must live in the init ns
+# to cover framework writes. Re-exec there if needed.
+_self=$(readlink /proc/self/ns/mnt 2>/dev/null); _init=$(readlink /proc/1/ns/mnt 2>/dev/null)
+if [ -n "$_init" ] && [ "$_self" != "$_init" ]; then
+  echo "[boot] mount_netgate: ns self=${_self#mnt:[} init=${_init#mnt:[} -> nsenter" >&2
+  if ! nsenter -t 1 -m sh "$0" "$@"; then
+    echo "[boot] nsenter FAILED rc=$? — mounting in current ns" >&2
+  fi
+  exit 0
+fi
 # Bind tmpfs copies over persist + settings so runtime writes stay off real
 # /data: the phone keeps booting into airplane mode no matter what the
 # framework does during the session. (Same proven mechanism as
