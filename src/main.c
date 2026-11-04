@@ -58,6 +58,11 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		sb_printf(o, ",\"anchor_fails\":%d,\"panic\":%s", g_anchor_fails,
 		          g_panic_airplane ? "true" : "false");
 		sb_printf(o, ",\"bpf_err\":\"%s\"", g_bpf_err);
+		{
+			int rt = 0, ra = 0;
+			pol_counts(&rt, &ra);
+			sb_printf(o, ",\"rules_total\":%d,\"rules_active\":%d", rt, ra);
+		}
 		sb_puts(o, ",");
 		fw_status_json(o);
 		sb_puts(o, ",");
@@ -68,6 +73,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		return 0;
 	}
 	if (!strcmp(method, "rules")) {
+		bp_harvest_hits();
 		pol_json_dump(o);
 		return 0;
 	}
@@ -109,8 +115,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		int rc = pol_add_rule_json(body, strlen(body), err, sizeof err);
 		sb_printf(o, "{\"ok\":%s,\"error\":\"%s\"}", rc == 0 ? "true" : "false", err);
 		if (rc == 0) {
-			fw_rebuild(g_pol.mode_enforce);
 			pol_save(g_policy_path);
+				fw_rebuild(g_pol.mode_enforce);
 		}
 		return 0;
 	}
@@ -124,8 +130,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		int rc = pol_del_rule(spec, err, sizeof err);
 		sb_printf(o, "{\"ok\":%s,\"error\":\"%s\"}", rc == 0 ? "true" : "false", err);
 		if (rc == 0) {
-			fw_rebuild(g_pol.mode_enforce);
 			pol_save(g_policy_path);
+				fw_rebuild(g_pol.mode_enforce);
 		}
 		return 0;
 	}
@@ -142,6 +148,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		return 0;
 	}
 	if (!strcmp(method, "stats")) {
+		bp_harvest_hits();
 		mon_stats_json(o);
 		return 0;
 	}
@@ -161,6 +168,29 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		prompt_answer(id, allow ? 1 : 2);
 		json_free(j);
 		sb_puts(o, "{\"ok\":true}");
+		return 0;
+	}
+	if (!strcmp(method, "log")) {
+		char *buf;
+		size_t len;
+		sb_puts(o, "{\"ok\":true,\"lines\":[");
+		if (read_file("/data/adb/netgate_ksu/netgated.out", &buf, &len) == 0) {
+			char *start = buf + (len > 6000 ? len - 6000 : 0);
+			while (start < buf + len && *start != ']')
+				start++;   /* land inside a timestamp bracket */
+			if (strchr(start, ']')) start = strchr(start, ']') + 2;
+			int first = 1;
+			char *save = start;
+			for (char *ln = strtok_r(start, "\n", &save); ln;
+			     ln = strtok_r(NULL, "\n", &save)) {
+				sb_printf(o, "%s\"", first ? "" : ",");
+				first = 0;
+				sb_putsz(o, ln);
+				sb_puts(o, "\"");
+			}
+			free(buf);
+		}
+		sb_puts(o, "]}");
 		return 0;
 	}
 	if (!strcmp(method, "unlock")) {
@@ -189,8 +219,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			                    : !strcmp(d, "ask") ? ACT_ASK : ACT_DENY;
 			bp_set_flags();
 			pol_apply_bpf();
-			fw_rebuild(g_pol.mode_enforce);
 			pol_save(g_policy_path);
+				fw_rebuild(g_pol.mode_enforce);
 			sb_puts(o, "{\"ok\":true}");
 		} else
 			sb_puts(o, "{\"ok\":false,\"error\":\"default\"}");
@@ -246,6 +276,119 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 	if (!strcmp(method, "rescan")) {
 		pol_rescan_pkgs();
 		pol_apply_bpf();
+		sb_puts(o, "{\"ok\":true}");
+		return 0;
+	}
+	if (!strcmp(method, "rules.set")) {
+		char err[128] = "";
+		int rc = pol_patch_rule_json(body, strlen(body), err, sizeof err);
+		sb_printf(o, "{\"ok\":%s,\"error\":\"%s\"}", rc == 0 ? "true" : "false", err);
+		if (rc == 0) {
+			pol_save(g_policy_path);
+				fw_rebuild(g_pol.mode_enforce);
+		}
+		return 0;
+	}
+	if (!strcmp(method, "rules.import")) {
+		char err[128] = "";
+		int rc = pol_import_json(body, strlen(body), err, sizeof err);
+		sb_printf(o, "{\"ok\":%s,\"error\":\"%s\"}", rc == 0 ? "true" : "false", err);
+		if (rc == 0) {
+			pol_apply_bpf();
+			pol_save(g_policy_path);
+				fw_rebuild(g_pol.mode_enforce);
+		}
+		return 0;
+	}
+	if (!strcmp(method, "monitor.agg")) {
+		long long since = 0;
+		const char *p = strstr(body, "since=");
+		if (p)
+			since = atoll(p + 6);
+		mon_agg_json(o, since);
+		return 0;
+	}
+	if (!strcmp(method, "sync")) {
+		sb_printf(o, "{\"ok\":true,\"propagated\":%d}", sync_now());
+		return 0;
+	}
+	if (!strcmp(method, "flags")) {
+		char *buf;
+		size_t len;
+		sb_puts(o, "{\"ok\":true,\"flags\":{");
+		if (read_file("/data/adb/modules/netgate_ksu/config/module.conf",
+		              &buf, &len) == 0) {
+			int first = 1;
+			char *save = buf;
+			for (char *ln = strtok_r(buf, "\n", &save); ln;
+			     ln = strtok_r(NULL, "\n", &save)) {
+				if (*ln == '#' || !strchr(ln, '='))
+					continue;
+				char *eq = strchr(ln, '=');
+				*eq = 0;
+				sb_printf(o, "%s\"%s\":\"%s\"", first ? "" : ",", ln,
+				          eq + 1);
+				first = 0;
+			}
+			free(buf);
+		}
+		sb_puts(o, "}}");
+		return 0;
+	}
+	if (!strcmp(method, "flags.set")) {
+		jval *j = json_parse(body, strlen(body));
+		const char *k = jstr(j, "key"), *v = jstr(j, "value");
+		int ok = 0;
+		if (k && v && *k && strlen(k) < 32 && strlen(v) < 16) {
+			char *buf;
+			size_t len;
+			const char *F = "/data/adb/modules/netgate_ksu/config/module.conf";
+			if (read_file(F, &buf, &len) == 0) {
+				sbuf o2;
+				sb_init(&o2);
+				int found = 0;
+				char *save = buf;
+				for (char *ln = strtok_r(buf, "\n", &save); ln;
+				     ln = strtok_r(NULL, "\n", &save)) {
+					if (!strncmp(ln, k, strlen(k)) && ln[strlen(k)] == '=') {
+						sb_printf(&o2, "%s=%s\n", k, v);
+						found = 1;
+					} else
+						sb_printf(&o2, "%s\n", ln);
+				}
+				if (!found)
+					sb_printf(&o2, "%s=%s\n", k, v);
+				ok = write_file_atomic(F, o2.b, o2.len) == 0;
+				sb_free(&o2);
+				free(buf);
+			}
+		}
+		json_free(j);
+		sb_printf(o, "{\"ok\":%s}", ok ? "true" : "false");
+		return 0;
+	}
+	if (!strcmp(method, "factory.reset")) {
+		char *def = NULL;
+		if (read_file("/data/adb/modules/netgate_ksu/config/policy.json",
+		              &def, NULL) < 0 || !def) {
+			sb_puts(o, "{\"ok\":false,\"error\":\"no default policy\"}");
+			return 0;
+		}
+		write_file_atomic(g_policy_path, def, strlen(def));
+		free(def);
+		pol_load(g_policy_path);
+		pol_apply_bpf();
+		fw_rebuild(g_pol.mode_enforce);
+		mon_clear();
+		radio_set("wifi", 0);
+		radio_set("mobile", 0);
+		radio_set("airplane", 1);
+		radio_mark_desired("wifi", 0);
+		radio_mark_desired("mobile", 0);
+		radio_mark_desired("airplane", 1);
+		radio_save_desired(g_desired_path);
+		sync_now(); /* push re-pinned tmpfs state (airplane=1) to real /data */
+		ng_log("api: factory reset — minimum policy, radios off, pins synced");
 		sb_puts(o, "{\"ok\":true}");
 		return 0;
 	}
@@ -415,16 +558,40 @@ int cmd_serve(void)
 		}
 		if (now - last_sweep >= 5000) {
 			last_sweep = now;
-			pol_sweep_learn();
+			static int up_reg[NG_MAX_UPSTREAM];
+			static int up_init;
+			if (!up_init) {
+				up_init = 1;
+				for (int k = 0; k < NG_MAX_UPSTREAM; k++)
+					up_reg[k] = dns_upstream_fd(k);
+			}
+			for (int ui = 0; ui < NG_MAX_UPSTREAM; ui++) {
+				int fd = dns_upstream_fd(ui);
+				if (fd >= 0 && fd != up_reg[ui]) {
+					up_reg[ui] = fd;
+					add_fd(ep, fd);
+				}
+				if (fd < 0)
+					up_reg[ui] = -1;
+			}
+			pol_sweep();
 			radio_bind_watch();
 			radio_reconcile(g_desired_path);
+			bp_harvest_hits();
+			sync_scan();
+			api_http_drain();
+			if (pol_take_dirty()) {
+				pol_save(g_policy_path);
+					fw_rebuild(g_pol.mode_enforce);
+			}
 		}
 		if (now - last_flush >= 30000) {
 			last_flush = now;
 			mon_flush_file(NG_MONITOR_LOG);
 		}
-		if (now - last_save >= 60000) {
-			last_save = now;
+		if (now - last_save >= 3600000) {
+			last_save = now; /* hourly checkpoint only; desired is saved
+	                       * on transitions (reconcile/tracking/ctl) */
 			radio_save_desired(g_desired_path);
 		}
 		if (now - last_rescan >= 900000) {

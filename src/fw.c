@@ -84,6 +84,8 @@ static void ip_lines(sbuf *o, int v6)
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < g_pol.n_ipr; i++) {
 			ip_rule *r = &g_pol.ipr[i];
+			if (!r->enabled)
+				continue;
 			int want_deny = pass == 0;
 			int is_deny = r->action == ACT_DENY;
 			if (want_deny != is_deny || r->action == ACT_ASK)

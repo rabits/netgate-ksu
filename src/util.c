@@ -341,3 +341,55 @@ int run_sh(const char *cmd)
 	char sink[4];
 	return run_sh_out(cmd, sink, sizeof sink);
 }
+
+/* Streaming scrubbed exec: line callback for large outputs (pm list). */
+int run_sh_stream(const char *cmd, void (*on_line)(char *ln, void *ctx),
+                  void *ctx)
+{
+	int pfd[2];
+	if (pipe(pfd) < 0)
+		return -1;
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		/* the scrubbed child: clean signal state, no inherited fds */
+		sigset_t all;
+		sigfillset(&all);
+		sigprocmask(SIG_UNBLOCK, &all, NULL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGCHLD, SIG_DFL);
+		int devnull = open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			dup2(devnull, 2);
+			if (devnull > 2)
+				close(devnull);
+		}
+		for (int fd = 3; fd < 1024; fd++)
+			if (fd != pfd[1])
+				close(fd);
+		setenv("PATH", "/product/bin:/system_ext/bin:/system/bin:/vendor/bin", 1);
+		setenv("HOME", "/data/local/tmp", 1);
+		setenv("ANDROID_ROOT", "/system", 1);
+		setenv("TMPDIR", "/data/local/tmp", 1);
+		execl("/system/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	char ln[512];
+	FILE *f = fdopen(pfd[0], "r");
+	if (f) {
+		while (fgets(ln, sizeof ln, f))
+			on_line(ln, ctx);
+		fclose(f);
+	} else
+		close(pfd[0]);
+	int st = 0;
+	waitpid(pid, &st, 0);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}

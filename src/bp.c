@@ -5,6 +5,7 @@
  * No libbpf/BTF/CO-RE: bpf/netgate.bpf.c is compiled for exactly this loader.
  */
 #include "ng.h"
+#include <arpa/inet.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -569,7 +570,10 @@ static int pin_lookup(const char *map)
 	union bpf_attr a;
 	memset(&a, 0, sizeof a);
 	a.pathname = (uint64_t)(uintptr_t)path;
-	a.file_flags = 0; /* O_RDWR-ish: kernel maps to ACC via bits */
+	a.file_flags = 0; /* RDONLY view: sufficient for mapdump/ctl reads;
+	                   * the daemon's write fds come from map creation.
+	                   * (O_RDWR is rejected with EINVAL by OBJ_GET on
+	                   * this kernel.) */
 	int fd = sys_bpf(7 /* BPF_OBJ_GET */, &a, sizeof a);
 	if (fd < 0)
 		ng_log("bpf: obj_get pin %s: %s", path, strerror(errno));
@@ -720,6 +724,20 @@ void pol_apply_bpf(void)
 	n_learn = 0;
 
 	bp_set_flags();
+	/* Infrastructure: the gate's own upstream DNS servers are always
+	 * reachable — no user rule needed (resolve path stays open even
+	 * under default-deny; IPs come from policy.json upstream_dns). */
+	for (int i2 = 0; i2 < NG_MAX_UPSTREAM; i2++) {
+		const char *u = g_pol.upstream[i2];
+		if (!u[0]) continue;
+		char ipb[64]; snprintf(ipb, sizeof ipb, "%s", u);
+		char *cl = strchr(ipb, ':'); if (cl) *cl = 0;
+		struct in_addr a4; struct in6_addr a6;
+		if (inet_pton(AF_INET, ipb, &a4) == 1)
+			add_pol(0xfffffffeU, 4, &a4, 0, 0, 0, 0, 0);
+		else if (inet_pton(AF_INET6, ipb, &a6) == 1)
+			add_pol(0xfffffffeU, 6, &a6, 0, 0, 0, 0, 0);
+	}
 
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];
@@ -738,6 +756,8 @@ void pol_apply_bpf(void)
 
 	for (int i = 0; i < g_pol.n_ipr; i++) {
 		ip_rule *r = &g_pol.ipr[i];
+		if (!r->enabled)
+			continue;
 		if (r->prefix && r->prefix != (r->fam == 4 ? 32 : 128))
 			continue; /* CIDR expansion: v1.x */
 		uint32_t uid = r->uid;
@@ -812,4 +832,74 @@ int bp_drain_events(void)
 			break;
 	}
 	return n;
+}
+
+/* ---- rule hit accounting: fold in-map counters into userspace policy ----
+ * Verdicts in map_pol4/pol6 carry {rule_id, hits}; the hooks bump hits on
+ * every match. We snapshot per-rule totals and feed the delta to
+ * pol_note_hits(), so once_rules expire and the Rules tab shows truth. */
+struct bp_hitrow { uint32_t id, tot; };
+static struct bp_hitrow hit_prev[512];
+int bp_hits_snapshot(struct bp_hitrow *out, int max);
+int bp_hits_snapshot(struct bp_hitrow *out, int max)
+{
+	int n = 0;
+	for (int i = 0; i < 512 && n < max; i++)
+		if (hit_prev[i].id && hit_prev[i].tot)
+			out[n++] = hit_prev[i];
+	return n;
+}
+
+void bp_harvest_hits(void)
+{
+	uint32_t acc[512];
+	uint32_t acc_id[512];
+	int acc_n = 0;
+	uint8_t key[32], nkey[32];
+	const int ks[2] = { 8, 20 };
+	for (int mi = 0; mi < 2; mi++) {
+		const char *map = mi ? "pol6" : "pol4";
+		int ksx = ks[mi];
+		int have = bp_next(map, NULL, nkey) == 0; /* first key */
+		int it = 0;
+		while (have && it++ < 20000) {
+			uint8_t val[40];
+			if (bp_get(map, nkey, val) == 0) {
+				uint32_t rid, hits;
+				memcpy(&rid, val + 4, 4);   /* ng_verdict.rule_id */
+				memcpy(&hits, val + 12, 4); /* ng_verdict.hits    */
+				if (rid) {
+					int q;
+					for (q = 0; q < acc_n; q++)
+						if (acc_id[q] == rid) { acc[q] += hits; break; }
+					if (q == acc_n && acc_n < 512) {
+						acc_id[acc_n] = rid;
+						acc[acc_n++] = hits;
+					}
+				}
+			}
+			memcpy(key, nkey, (size_t)ksx);
+			have = bp_next(map, key, nkey);
+		}
+	}
+	for (int q = 0; q < acc_n; q++) {
+		int k;
+		for (k = 0; k < 512; k++)
+			if (hit_prev[k].id == acc_id[q])
+				break;
+		uint32_t delta = 0;
+		if (k < 512) {
+			delta = acc[q] >= hit_prev[k].tot ? acc[q] - hit_prev[k].tot : acc[q];
+			hit_prev[k].tot = acc[q];
+		} else {
+			for (k = 0; k < 512; k++)
+				if (!hit_prev[k].id || hit_prev[k].tot > acc[q])
+					break;
+			hit_prev[k].id = acc_id[q];
+			hit_prev[k].tot = acc[q];
+			delta = acc[q]; /* adopt counters predating our first sight */
+		}
+		if (delta)
+			pol_note_hits(acc_id[q], delta);
+	}
 }

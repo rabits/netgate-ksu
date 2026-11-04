@@ -3,6 +3,8 @@
  * ip->host learning for enrichment, prompt (ask) queue.
  */
 #include "ng.h"
+#include <unistd.h>
+#define NG_EV_DNSQ 6 /* userspace-only reason: gate-observed DNS query */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +134,7 @@ static const char *reason2s(uint8_t r)
 	case NG_EV_REDIR:   return "dns";
 	case NG_EV_EXEMPT:  return "exempt";
 	case NG_EV_MONITOR: return "watch";
+	case NG_EV_DNSQ:    return "dnsq";
 	default:            return "?";
 	}
 }
@@ -146,14 +149,24 @@ void mon_json(sbuf *o, long long since_ms, int limit)
 		mon_evt *m = &ring[(start + i) % NG_EVT_RING_CAP];
 		if (m->ts_ms <= since_ms)
 			continue;
+		char *ph = NULL;
+		if (m->pay_len) {
+			ph = malloc(4 + (size_t)m->pay_len * 2 + 1);
+			int p2 = sprintf(ph, ",\"pay\":\"");
+			for (int x = 0; x < m->pay_len; x++)
+				p2 += sprintf(ph + p2, "%02x", m->pay[x]);
+			sprintf(ph + p2, "\"");
+		}
 		sb_printf(o, "%s{\"ts\":%lld,\"uid\":%u,\"pid\":%u,\"pkg\":\"%s\","
 		          "\"comm\":\"",
 		          first ? "" : ",", m->ts_ms, m->uid, m->pid, m->pkg);
 		sb_putsz(o, m->comm);
 		sb_printf(o, "\",\"host\":\"%s\",\"ip\":\"%s\",\"fam\":%u,"
-		          "\"proto\":%u,\"port\":%u,\"reason\":\"%s\",\"rule_id\":%u}",
+		          "\"proto\":%u,\"port\":%u,\"reason\":\"%s\",\"rule_id\":%u%s}",
 		          m->host, m->ipstr, m->fam, m->proto, m->dport,
-		          reason2s(m->reason), m->rule_id);
+		          reason2s(m->reason), m->rule_id, ph ? ph : "");
+		if (ph)
+			free(ph);
 		first = 0;
 		n++;
 	}
@@ -294,3 +307,126 @@ void mon_prompts_json(sbuf *o)
 }
 
 void dns_prompt_decided(uint32_t prompt_id, int allow);
+
+/* ---- per-app aggregation over the event ring ---- */
+typedef struct {
+	uint32_t uid;
+	int n, denied, allowed;
+	long long last_ms;
+	char pkg[128], comm[16];
+	struct { char name[160]; int cnt; } top[6];
+} agg_e;
+static agg_e aggs[128];
+
+static void agg_bump(agg_e *a, const mon_evt *m)
+{
+	a->n++;
+	if (m->reason == NG_EV_DENY) a->denied++;
+	if (m->reason == NG_EV_ALLOW || m->reason == NG_EV_MONITOR) a->allowed++;
+	if (m->ts_ms > a->last_ms) a->last_ms = m->ts_ms;
+	const char *nm = m->host[0] ? m->host : m->ipstr;
+	if (!nm[0])
+		return;
+	for (int i = 0; i < 6; i++) {
+		if (!a->top[i].cnt) {
+			snprintf(a->top[i].name, sizeof a->top[i].name, "%s/%u", nm, m->dport);
+			a->top[i].cnt = 1;
+			return;
+		}
+		if (!strncmp(a->top[i].name, nm, 150)) { a->top[i].cnt++; return; }
+	}
+	/* full: replace the weakest */
+	int w = 0;
+	for (int i = 1; i < 6; i++) if (a->top[i].cnt < a->top[w].cnt) w = i;
+	snprintf(a->top[w].name, sizeof a->top[w].name, "%s/%u", nm, m->dport);
+	a->top[w].cnt = 1;
+}
+
+void mon_agg_json(sbuf *o, long long since_ms)
+{
+	memset(aggs, 0, sizeof aggs);
+	int start = (ring_head - ring_count + NG_EVT_RING_CAP) % NG_EVT_RING_CAP;
+	for (int i = 0; i < ring_count; i++) {
+		mon_evt *m = &ring[(start + i) % NG_EVT_RING_CAP];
+		if (m->ts_ms < since_ms)
+			continue;
+		agg_e *a = NULL;
+		int free_slot = -1;
+		for (int k = 0; k < 128; k++) {
+			if (aggs[k].n && aggs[k].uid == m->uid) { a = &aggs[k]; break; }
+			if (free_slot < 0 && !aggs[k].n) free_slot = k;
+		}
+		if (!a) {
+			if (free_slot < 0)
+				continue;
+			a = &aggs[free_slot];
+			a->uid = m->uid;
+			const char *pkg = m->pkg[0] ? m->pkg : pol_pkg_of_uid(m->uid);
+			snprintf(a->pkg, sizeof a->pkg, "%s", pkg ? pkg : m->comm);
+			snprintf(a->comm, sizeof a->comm, "%s", m->comm);
+		}
+		agg_bump(a, m);
+	}
+	for (int i = 0; i < 128; i++)
+		for (int j = i + 1; j < 128; j++)
+			if (aggs[j].n && (!aggs[i].n || aggs[j].last_ms > aggs[i].last_ms)) {
+				agg_e t = aggs[i];
+				aggs[i] = aggs[j];
+				aggs[j] = t;
+			}
+	sb_puts(o, "{\"aggs\":[");
+	for (int i = 0; i < 128 && aggs[i].n; i++) {
+		agg_e *a = &aggs[i];
+		sb_printf(o, "%s{\"uid\":%u,\"pkg\":\"", i ? "," : "", a->uid);
+		sb_putsz(o, a->pkg[0] ? a->pkg : a->comm);
+		sb_puts(o, "\",\"comm\":\"");
+		sb_putsz(o, a->comm);
+		sb_printf(o, "\",\"n\":%d,\"denied\":%d,\"allowed\":%d,\"last_ms\":%lld,"
+		           "\"top\":[", a->n, a->denied, a->allowed, a->last_ms);
+		for (int k = 0; k < 6 && a->top[k].cnt; k++) {
+			sb_printf(o, "%s{\"d\":\"", k ? "," : "");
+			sb_putsz(o, a->top[k].name);
+			sb_printf(o, "\",\"c\":%d}", a->top[k].cnt);
+		}
+		sb_puts(o, "]}");
+	}
+	sb_puts(o, "]}");
+}
+
+void mon_note_payload(uint32_t uid, const char *host, const uint8_t *pay,
+                      uint16_t len)
+{
+	if (len > 76)
+		len = 76;
+	for (int i = 0; i < ring_count; i++) {
+		int idx = (ring_head - 1 - i + NG_EVT_RING_CAP * 2) % NG_EVT_RING_CAP;
+		mon_evt *m = &ring[idx];
+		if (m->uid == uid && (!host[0] || !m->host[0] ||
+		                      !strcasecmp(m->host, host)) && !m->pay_len) {
+			if (!m->host[0] && host[0])
+				snprintf(m->host, sizeof m->host, "%s", host);
+			memcpy(m->pay, pay, len);
+			m->pay_len = len;
+			return;
+		}
+	}
+}
+
+void mon_clear(void)
+{
+	memset(ring, 0, sizeof ring);
+	memset(aggs, 0, sizeof aggs);
+	memset(iphost, 0, sizeof iphost);
+	ring_head = ring_count = 0;
+	evt_seq = 0;
+	dirty_file = 0;
+	n_iphost = 0;
+	prompt *pp2 = p_list;
+	while (pp2) {
+		prompt *nx = pp2->next;
+		free(pp2);
+		pp2 = nx;
+	}
+	p_list = NULL;
+	truncate(NG_MONITOR_LOG, 0);
+}

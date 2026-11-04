@@ -14,83 +14,207 @@
 </header>
 
 <nav>
-  <button data-tab="status" class="on">Status</button>
-  <button data-tab="monitor">Monitor</button>
-  <button data-tab="apps">Apps</button>
-  <button data-tab="settings">Settings</button>
+  <button data-tab="status" class="on" title="Overall health and quick actions">Status</button>
+  <button data-tab="monitor" title="Who is trying to reach the network right now">Monitor</button>
+  <button data-tab="rules" title="All allow/deny rules with hit statistics">Rules</button>
+  <button data-tab="apps" title="Per-application policy">Apps</button>
+  <button data-tab="settings" title="Firewall configuration and module flags">Settings</button>
+  <button data-tab="help" title="How to use this module">Help</button>
 </nav>
 
 <main>
-  <section id="tab-status" class="on">
-    <div class="card" id="statusCard"><div class="muted">loading…</div></div>
-    <div class="card">
-      <div class="row"><div>Firewall mode</div>
-        <span>
-          <button id="btnEnforce">Enforce</button>
-          <button id="btnMonitor">Monitor</button>
-        </span>
-      </div>
-      <div class="row"><div>Radio restore</div>
-        <span>
-          <button id="btnApOn">Airplane on</button>
-          <button id="btnWifiToggle">WiFi</button>
-          <button id="btnDataToggle">LTE</button>
-        </span>
-      </div>
-    </div>
-  </section>
+<section id="tab-status" class="on">
+  <div class="card" id="statusCard"><div class="muted">loading…</div></div>
 
-  <section id="tab-monitor">
-    <div class="card">
-      <div class="row">
-        <div>Live attempts <span id="monCount" class="muted"></span></div>
-        <span>
-          <button id="btnMonPause">Pause</button>
-          <button id="btnMonClear" class="sec">Clear</button>
-        </span>
-      </div>
-      <div class="muted tip">Denies appear here instantly. One-tap rules go below each row: allow the whole app, or only this destination.</div>
+  <div class="card">
+    <div class="row"><div><b>Firewall mode</b>
+      <div class="hint" id="modeNow">…</div></div></div>
+    <div class="grid2">
+      <button id="btnEnforce" title="Block everything that has no allow rule. New attempts appear in Monitor and can be allowed with one tap.">🔒 Enforce<br><small>deny by default</small></button>
+      <button id="btnMonitor" title="Let ALL traffic through, but still record who talks to whom. Use while discovering which rules you need — the firewall is effectively OFF.">👁 Monitor<br><small>log everything</small></button>
     </div>
-    <div id="monList"></div>
-    <div class="card" id="promptCard">
-      <div class="row"><div>Pending prompts</div><button id="btnPromptRefresh" class="sec">Refresh</button></div>
-      <div id="promptList" class="muted">none</div>
-    </div>
-    <div class="card"><div class="row"><div>Per-uid counters</div></div><div id="statsList" class="mono small"></div></div>
-  </section>
+    <div class="hint">Switching to <b>Monitor</b> temporarily removes protection: every app may reach the network. Switch back to Enforce when your rules are in place.</div>
+  </div>
 
-  <section id="tab-apps">
-    <div class="card">
-      <input id="appSearch" placeholder="filter packages…" autocomplete="off"/>
-      <button id="btnRescan" class="sec">Rescan</button>
+  <div class="card">
+    <div class="row"><div><b>Network radios</b></div></div>
+    <div class="grid3">
+      <button id="btnApOn" title="Force airplane mode ON. The phone will boot into airplane mode again after any reboot.">✈ Airplane ON</button>
+      <button id="btnWifiToggle" title="Turn WiFi on. Allowed by the firewall immediately (portal + your rules still apply).">📶 WiFi</button>
+      <button id="btnDataToggle" title="Turn cellular data on (SIM must be present).">📡 LTE</button>
     </div>
-    <div id="appList"></div>
-  </section>
+    <div class="hint">Radios you enable here become the <b>desired state</b>: after any reboot NetGate boots the phone in airplane mode, brings the firewall up, then restores exactly these radios.</div>
+  </div>
 
-  <section id="tab-settings">
-    <div class="card">
-      <div class="row"><div>Default for apps without rules</div>
-        <select id="selDefault">
-          <option value="deny">deny</option>
-          <option value="ask">ask</option>
-          <option value="allow">allow</option>
-        </select>
+  <div class="card" id="shadowCard">
+    <div class="row"><div><b>Settings shadow</b>
+      <div class="hint">Framework writes are absorbed on tmpfs so an unexpected reboot lands back in airplane mode. Legitimate changes are propagated to real <code>/data</code> automatically (airplane flag always re-pinned).</div></div></div>
+    <div class="row" id="bindDots"></div>
+    <div class="row"><div id="syncInfo" class="muted"></div>
+      <button id="btnSync" class="sec" title="Push current settings values from the shadow copies into the real /data files right now (also runs automatically every 15 s).">Sync now</button></div>
+  </div>
+</section>
+
+<section id="tab-monitor">
+  <div class="card">
+    <div class="row">
+      <div class="seg">
+        <button id="segLive" class="on" title="Every connection attempt as it happens">Live</button>
+        <button id="segAgg" title="Per-app summary: attempt counts, deny share, last activity, most-attempted destinations">Aggregate</button>
       </div>
-      <div class="row"><div>Upstream DNS (comma separated)</div></div>
-      <input id="inUpstream" placeholder="223.5.5.5, 8.8.8.8"/>
-      <div class="row"><div>Prompt hold timeout (ms)</div><input id="inTimeout" size="7"/></div>
-      <button id="btnSaveCfg">Save + apply</button>
+      <span><span id="monCount" class="muted small"></span>
+        <button id="btnMonPause" class="sec" title="Freeze the list (Aggregate keeps refreshing)">Pause</button>
+        <button id="btnMonClear" class="sec" title="Forget displayed entries">Clear</button>
+      </span>
     </div>
-    <div class="card">
-      <div class="row"><div>Module flags</div></div>
-      <div id="confFlags" class="small"></div>
+    <div class="muted tip" id="monTip">Denied attempts appear instantly. Use “+ rule” to allow exactly that destination, or “allow app” to trust the whole application. Every rule gets hit statistics in the Rules tab.</div>
+  </div>
+  <div id="monList"></div>
+  <div id="aggList"></div>
+  <div class="card" id="promptCard">
+    <div class="row"><div><b>Pending prompts</b>
+      <div class="hint">When the default is “ask”, connections hold here until you decide.</div></div>
+      <button id="btnPromptRefresh" class="sec">Refresh</button></div>
+    <div id="promptList" class="muted">none</div>
+  </div>
+  <div class="card"><div class="row"><div>Per-uid counters</div></div>
+    <div id="statsList" class="mono small"></div></div>
+</section>
+
+<section id="tab-rules">
+  <div class="card">
+    <div class="row">
+      <div><b>Rules</b> <span id="ruleCounts" class="muted"></span></div>
+      <span>
+        <button id="btnAddRule" title="Create a rule for any app / host / IP with options">＋ New rule</button>
+        <button id="btnExport" class="sec" title="Copy the full policy as JSON (backup or share)">Export</button>
+        <button id="btnImport" class="sec" title="Replace the policy from JSON (Export format)">Import</button>
+      </span>
     </div>
-    <div class="card"><div class="row"><div>Daemon log (tail)</div><button id="btnLog" class="sec">Load</button></div>
-      <pre id="logOut" class="mono small"></pre></div>
-  </section>
+    <div class="hint">Toggling a rule off keeps its statistics. “once” rules auto-disable after their hit budget; “window” rules expire at a set time.</div>
+  </div>
+  <div id="ruleList"></div>
+</section>
+
+<section id="tab-apps">
+  <div class="card">
+    <input id="appSearch" placeholder="filter packages…" autocomplete="off" title="Match package name or label"/>
+    <button id="btnRescan" class="sec" title="Re-read installed packages from the package manager">Rescan</button>
+  </div>
+  <div id="appList"></div>
+</section>
+
+<section id="tab-settings">
+  <div class="card">
+    <div class="row"><div><b>Default for apps without rules</b>
+      <div class="hint">“deny” = strict firewall; “ask” = hold new destinations as prompts; “allow” = only explicit deny rules apply.</div></div>
+      <select id="selDefault" title="Fallback action for traffic that matches no rule">
+        <option value="deny">deny</option>
+        <option value="ask">ask</option>
+        <option value="allow">allow</option>
+      </select></div>
+    <div class="row"><div><b>Upstream DNS</b>
+      <div class="hint">Where the gate forwards allowed lookups. Comma-separated IPs.</div></div></div>
+    <input id="inUpstream" placeholder="223.5.5.5, 8.8.8.8" title="Only reachable when you add an allow rule for them — the gate itself is exempt"/>
+    <div class="row"><label class="small"><input type="checkbox" id="inDnsOpen" checked
+      title="Apps may always ask the local gate for names (queries are answered per policy or refused). Their actual connections still need rules — opening DNS leaks no data, only reveals which names an app looks up."/>
+      Allow DNS to the local gate by default (recommended)</label></div>
+    <div class="row"><div><b>Prompt hold timeout (ms)</b>
+      <div class="hint">How long “ask” connections wait for your decision before being denied.</div></div>
+      <input id="inTimeout" size="7"/></div>
+    <button id="btnSaveCfg" title="Write policy.json and apply immediately">Save + apply</button>
+  </div>
+
+  <div class="card">
+    <div class="row"><div><b>Module flags</b>
+      <div class="hint">Boot-time behavior; changes take effect on the next GhostLock autostart.</div></div></div>
+    <div id="confFlags"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><div><b>Factory reset</b>
+      <div class="hint">Restore the full-protection default: policy wiped to the shipped
+      minimum, monitor and statistics cleared, radios switched off and airplane mode ON —
+      and the on-disk boot state re-pinned, so the next boot stays in airplane mode until
+      the firewall comes up again. Bind pins and module flags are kept.</div></div>
+      <button id="btnFactory" class="danger" title="Wipe rules/monitor/stats, radios off, airplane on, boot pins re-applied">🧹 Reset everything</button></div>
+  </div>
+
+  <div class="card"><div class="row"><div><b>Daemon log (tail)</b></div>
+    <button id="btnLog" class="sec">Load</button></div>
+    <pre id="logOut" class="mono small"></pre></div>
+</section>
+
+<section id="tab-help">
+  <div class="card doc">
+    <h3>How NetGate protects the phone</h3>
+    <p><b>1. Boot:</b> the phone always starts in airplane mode (the real settings files are
+    shadowed, so whatever happened in the last session cannot change this).</p>
+    <p><b>2. Root:</b> GhostLock/BakaSU load the kernel patch and this module starts
+    automatically: shadow bind-mounts are established, eBPF hooks + the netfilter chain go up
+    in <b>enforce</b> mode — from that instant nothing leaves the phone without a rule.</p>
+    <p><b>3. Unlock:</b> radios are restored to the state you had before the reboot (the
+    <i>desired</i> state). WiFi reconnects, but apps still can't send anything until allowed.</p>
+    <p>The modem's own IMS/VoLTE stack and the DNS gate itself are outside the policy;
+    everything from Android is covered, including uid 0/root and DoH/DoQ (via the DNS gate).</p>
+
+    <h3>First steps from “deny all”</h3>
+    <ol>
+      <li>Open <b>Monitor → Aggregate</b> and just use the phone for a few minutes.
+      Each app row shows what it keeps trying to reach.</li>
+      <li>Tap <b>+ rule</b> on a destination you trust — the rule is created, applied and
+      counted immediately. Start with account/sign-in hosts of apps you want to use.</li>
+      <li>For an app you fully trust, choose <b>allow app</b> (its per-app default becomes allow;
+      you can still add deny carve-outs like analytics hosts).</li>
+      <li>Check the <b>Rules</b> tab: “hits / last” tells you which rules actually work;
+      disable a rule to test, delete it when done. Use <b>Export</b> as backup before experiments.</li>
+    </ol>
+
+    <h3>Rule kinds</h3>
+    <table>
+      <tr><td><b>host</b></td><td>Domain (suffix match, <code>=exact</code> prefix for exact).
+      The DNS gate resolves it and installs a short-lived IP allow for the requesting app.
+      Covers apps using DoH too (their DNS is redirected to the gate).</td></tr>
+      <tr><td><b>ip</b></td><td>Literal destination IP/CIDR with optional proto/port.
+      For NTP, push servers, LAN boxes — anything without DNS.</td></tr>
+      <tr><td><b>app default</b></td><td>allow / deny / ask for a whole package.
+      Deny = kill switch even if other rules match.</td></tr>
+      <tr><td><b>window / once</b></td><td>Rule lifetime: until a timestamp, after N hits
+      (e.g. once_hits=1 for a one-time update), or forever.</td></tr>
+    </table>
+
+    <h3>Module flags (Settings tab)</h3>
+    <ul>
+      <li><b>AUTO_START</b> — run the pipeline on GhostLock autostart.</li>
+      <li><b>AUTO_MOUNT</b> — establish the settings shadow (required for the airplane guarantee).</li>
+      <li><b>AUTO_FIREWALL</b> — start enforcement. Disable only for debugging: without it, no traffic control.</li>
+      <li><b>AUTO_UNLOCK</b> — restore radios after the firewall is up. With it off the phone stays in airplane mode until you toggle radios in the UI.</li>
+      <li><b>FORCE_IMS_DISABLE</b> — keep vendor IMS/DM quiescent while shadowed.</li>
+      <li><b>ALLOW_RESTORE</b> — emergency: next boot stays in airplane even if desired=online.</li>
+    </ul>
+
+    <h3>Settings shadow &amp; Sync</h3>
+    <p>While protected, framework settings writes land on tmpfs copies. The sync loop compares
+    content every 15 s and propagates real changes back to <code>/data</code> (your WiFi on/off,
+    display settings, app preferences persist!), then re-pins <code>airplane_mode_on=1</code>
+    so the next boot is still guarded. <b>Sync now</b> forces a pass.</p>
+
+    <h3>Tips &amp; limitations</h3>
+    <ul>
+      <li><b>Monitor mode</b> = firewall effectively off (everything passes, still logged) —
+      a discovery tool, not a protection state.</li>
+      <li>System captive-portal checks get an automatic allow (you'll see rule “portal”); they leak
+      only “am I online?” probes, no app data.</li>
+      <li>Modem-side OTA (FOTA/OMA-DM) and IMS are outside the HLOS and unaffected by rules.</li>
+      <li>After a KernelSU/BakaSU module change, run <code>ksud soft-reboot</code> once for the
+      patched netd to take effect.</li>
+    </ul>
+  </div>
+</section>
 </main>
 
 <div id="toast" class="toast"></div>
+<div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
 <script src="app.js"></script>
 </body>
 </html>

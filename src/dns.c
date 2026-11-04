@@ -64,6 +64,7 @@ typedef struct {
 
 static int g_fd4 = -1, g_fd6 = -1, g_tcp = -1;
 static int g_upfd[NG_MAX_UPSTREAM];
+static int up_connected[NG_MAX_UPSTREAM];
 static struct sockaddr_storage g_upaddr[NG_MAX_UPSTREAM];
 static int g_nup;
 static cache_e cache[CACHE_N];
@@ -367,7 +368,14 @@ static void forward(const uint8_t *q, size_t qlen, uint32_t uid, const char *qna
 		return;
 	int srv = (int)(uid % (unsigned)g_nup);
 	/* lazy connect (see parse_upstream) */
-	static int connected[NG_MAX_UPSTREAM];
+	int *connected = up_connected;
+	if (g_upfd[srv] < 0) {
+		int fam = g_upaddr[srv].ss_family;
+		int fd = socket(fam, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		if (fd < 0)
+			return;
+		g_upfd[srv] = fd;
+	}
 	if (!connected[srv]) {
 		socklen_t nl = g_upaddr[srv].ss_family == AF_INET ?
 			sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
@@ -466,10 +474,31 @@ static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid,
 	enum rule_action act = g_pol.app_default;
 	uint32_t rule_id = 0;
 	int matched = pol_match_dns(uid, qname, &act, &rule_id);
-	if (!matched && g_pol.app_default == ACT_ASK)
+	/* A host rule "hit" means its name was resolved for a covered uid —
+	 * count it here, where the match is certain, not only via later
+	 * connects (which land on uid-attributed learned entries). */
+	if (matched && rule_id)
+		pol_note_hits(rule_id, 1);
+	if (!matched && g_pol.dns_open_default)
+		act = ACT_ALLOW; /* DNS to our gate is infrastructure, not data */
+	if (!matched && g_pol.app_default == ACT_ASK && !g_pol.dns_open_default)
 		act = ACT_ASK;
 	if (!g_pol.mode_enforce)
 		act = ACT_ALLOW; /* monitor: gate is a transparent forwarder */
+	/* rich monitor record: the query itself, with our decision */
+	{
+		struct ng_event ev;
+		memset(&ev, 0, sizeof ev);
+		ev.ts_ns = (uint64_t)(now_ns() % 1000000000000LL);
+		ev.uid = uid;
+		ev.reason = 6 /* NG_EV_DNSQ */;
+		ev.fam = 4;
+		ev.proto = 17;
+		ev.dport = 53;
+		ev.rule_id = rule_id;
+		mon_push(&ev);
+		mon_note_payload(uid, qname, q, (uint16_t)qlen);
+	}
 
 	if (act == ACT_DENY) {
 		uint8_t buf[DNS_MAX];
@@ -584,6 +613,16 @@ void dns_upstream_readable(int idx)
 	struct sockaddr_storage from;
 	socklen_t fl = sizeof from;
 	ssize_t n = recvfrom(g_upfd[idx], buf, sizeof buf, 0, (void *)&from, &fl);
+	if (n == 0 || (n < 0 && (errno == ENOTCONN || errno == ESHUTDOWN))) {
+		/* transport gone (radio teardown): EPOLLHUP is level-hot and
+		 * cannot be masked off — close the fd so the loop stops seeing
+		 * it; forward() reopens and the serve tick re-registers. */
+		close(g_upfd[idx]);
+		g_upfd[idx] = -1;
+		up_connected[idx] = 0;
+		ng_log("dns: upstream %d gone, will reopen on next query", idx);
+		return;
+	}
 	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED)) {
 		/* hard errors on connected UDP (e.g. ICMP unreachable across a
 		 * wifi flap) live in the error queue; EPOLLERR stays level-hot

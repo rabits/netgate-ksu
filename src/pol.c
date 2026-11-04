@@ -63,35 +63,61 @@ static void pkgmap_set(const char *pkg, uint32_t uid)
 	g_pol.n_pkgmap++;
 }
 
+typedef struct { int n; } pkgctx;
+static void pkg_line(char *line, void *vctx)
+{
+	pkgctx *c = vctx;
+	char *p = strstr(line, "uid:");
+	int ulen = 4;
+	if (!p)
+		p = strstr(line, "uid=");
+	if (!p) {
+		p = strstr(line, "userId=");
+		ulen = 7;
+	}
+	if (!p)
+		return;
+	uint32_t uid = strtoul(p + ulen, NULL, 10);
+	char *s2 = strstr(line, "package:");
+	if (!s2)
+		return;
+	s2 += 8;
+	char *e = strcspn(s2, " \r\n") + s2;
+	*e = 0;
+	pkgmap_set(s2, uid);
+	c->n++;
+}
+
 int pol_rescan_pkgs(void)
 {
-	FILE *f = popen("pm list packages -U 2>/dev/null", "r");
-	if (!f)
-		return -1;
-	char line[512];
+	/* /data/system/packages.list: "pkg uid flags gids..." — authoritative
+	 * uid map without binder (cmd package fails from daemon children:
+	 * BR_FAILED_REPLY). Labels come from the apps route via PM fallback. */
+	char *buf;
+	size_t len;
 	int n = 0;
-	while (fgets(line, sizeof line, f)) {
-		/* "package:com.foo uid=10123" (or "userId=") */
-		char *p = strstr(line, "uid=");
-		if (!p)
-			p = strstr(line, "userId=");
-		if (!p)
-			continue;
-		uint32_t uid = strtoul(p + (strstr(p, "userId=") == p ? 7 : 4), NULL, 10);
-		char *s = strstr(line, "package:");
-		if (!s)
-			continue;
-		s += 8;
-		char *e = strcspn(s, " \r\n") + s;
-		*e = 0;
-		pkgmap_set(s, uid);
-		n++;
+	if (read_file("/data/system/packages.list", &buf, &len) == 0) {
+		char *save = buf;
+		for (char *ln = strtok_r(buf, "\n", &save); ln;
+		     ln = strtok_r(NULL, "\n", &save)) {
+			char *sp = strchr(ln, ' ');
+			if (!sp)
+				continue;
+			uint32_t uid = strtoul(sp + 1, NULL, 10);
+			*sp = 0;
+			if (!isdigit(ln[0]))
+				pkgmap_set(ln, uid);
+			*sp = ' ';
+			n++;
+		}
+		free(buf);
 	}
-	pclose(f);
-	ng_log("pol: pkgmap refreshed (%d pkgs)", n);
-	(void)errno;
+	ng_log("rescan: n=%d (packages.list)", n);
 	return n;
 }
+
+
+
 
 /* app label from packages.xml */
 static void load_labels(void)
@@ -172,7 +198,7 @@ int pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
 			continue;
 		for (int h = 0; h < a->nhosts; h++) {
 			host_rule *hr = &a->hosts[h];
-			if (hr->expires_ms && hr->expires_ms < now_ms())
+			if (!hr->enabled || (hr->expires_ms && hr->expires_ms < now_ms()))
 				continue;
 			if (host_rule_match(hr, qname)) {
 				*act = hr->action;
@@ -184,20 +210,64 @@ int pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
 	return 0;
 }
 
+static int g_dirty; /* plane state changed (disable/consume): rebuild soon */
+int pol_take_dirty(void)
+{
+	int d = g_dirty;
+	g_dirty = 0;
+	return d;
+}
+
 void pol_note_hits(uint32_t rule_id, uint32_t n)
 {
-	for (int i = 0; i < g_pol.n_apps; i++)
-		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
-			if (g_pol.apps[i].hosts[h].rule_id == rule_id)
-				g_pol.apps[i].hosts[h].hits += n;
-	(void)n;
+	long long now = now_ms();
+	for (int i = 0; i < g_pol.n_apps; i++) {
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++) {
+			host_rule *hr = &g_pol.apps[i].hosts[h];
+			if (hr->rule_id != rule_id)
+				continue;
+			hr->hits += n;
+			hr->last_hit_ms = now;
+			if (hr->enabled && hr->once_hits && hr->hits >= hr->once_hits) {
+				hr->enabled = 0;
+				g_dirty = 1;
+			}
+			return;
+		}
+	}
+	for (int i = 0; i < g_pol.n_ipr; i++) {
+		ip_rule *r = &g_pol.ipr[i];
+		if (r->rule_id != rule_id)
+			continue;
+		r->hits += n;
+		r->last_hit_ms = now;
+		if (r->enabled && r->once_hits && r->hits >= r->once_hits) {
+			r->enabled = 0;
+			g_dirty = 1;
+		}
+		return;
+	}
 }
 
 /* ---------- load ---------- */
+static int pol_load_buf(char *buf, size_t len);
+static int pol_defaults(void);
 int pol_load(const char *path)
 {
 	char *buf;
 	size_t len;
+	if (read_file(path, &buf, &len) < 0) {
+		ng_log("pol: no policy at %s, defaults", path);
+		return -1;
+	}
+	pol_defaults();
+	int rc = pol_load_buf(buf, len);
+	free(buf);
+	return rc;
+}
+
+static int pol_defaults(void)
+{
 	memset(&g_pol, 0, sizeof g_pol);
 	g_pol.mode_enforce = 1;
 	g_pol.app_default = ACT_DENY;
@@ -206,15 +276,15 @@ int pol_load(const char *path)
 	g_pol.learn_allow = 1;
 	g_pol.cache_ttl_floor = 60;
 	g_pol.next_rule_id = 1;
+	return 0;
+}
 
-	if (read_file(path, &buf, &len) < 0) {
-		ng_log("pol: no policy at %s, defaults", path);
-		return -1;
-	}
+
+static int pol_load_buf(char *buf, size_t len)
+{
 	jval *root = json_parse(buf, len);
-	free(buf);
 	if (!root) {
-		ng_log("pol: parse error in %s", path);
+		ng_log("pol: parse error in policy");
 		return -1;
 	}
 	const char *mode = jstr(root, "mode");
@@ -225,7 +295,8 @@ int pol_load(const char *path)
 	g_pol.learn_allow = jbool(root, "learn_allow", 1);
 	g_pol.cache_ttl_floor = (long long)jnum(root, "cache_ttl_floor", 60);
 
-	jval *ups = jobj_get(root, "upstream_dns");
+	g_pol.dns_open_default = jbool(root, "dns_open_default", 1);
+jval *ups = jobj_get(root, "upstream_dns");
 	if (ups && ups->kind == 'A') {
 		for (jval *v = ups->child; v && g_pol.n_upstream < NG_MAX_UPSTREAM; v = v->next)
 			if (v->kind == 'S' && v->str) {
@@ -263,6 +334,13 @@ int pol_load(const char *path)
 					hr->proto = (uint8_t)jnum(h, "proto", 0);
 					hr->port = (uint16_t)jnum(h, "port", 0);
 					hr->expires_ms = (long long)jnum(h, "expires_ms", 0);
+					hr->enabled = jbool(h, "enabled", 1);
+					hr->once_hits = (uint32_t)jnum(h, "once_hits", 0);
+					hr->hits = (uint32_t)jnum(h, "hits", 0);
+					hr->last_hit_ms = (long long)jnum(h, "last_hit_ms", 0);
+					const char *hd = jstr(h, "desc");
+					if (hd)
+						snprintf(hr->desc, sizeof hr->desc, "%s", hd);
 					hr->rule_id = g_pol.next_rule_id++;
 				}
 			}
@@ -303,6 +381,13 @@ int pol_load(const char *path)
 			ir->port = (uint16_t)jnum(r, "port", 0);
 			ir->action = s2act(jstr(r, "action"));
 			ir->expires_ms = (long long)jnum(r, "expires_ms", 0);
+			ir->enabled = jbool(r, "enabled", 1);
+			ir->once_hits = (uint32_t)jnum(r, "once_hits", 0);
+			ir->hits = (uint32_t)jnum(r, "hits", 0);
+			ir->last_hit_ms = (long long)jnum(r, "last_hit_ms", 0);
+			const char *rd = jstr(r, "desc");
+			if (rd)
+				snprintf(ir->desc, sizeof ir->desc, "%s", rd);
 			ir->rule_id = g_pol.next_rule_id++;
 		}
 	}
@@ -313,6 +398,74 @@ int pol_load(const char *path)
 	     g_pol.mode_enforce ? "enforce" : "monitor", act2s(g_pol.app_default),
 	     g_pol.n_apps, g_pol.n_ipr);
 	return 0;
+}
+
+int pol_import_json(const char *json, size_t len, char *err, size_t errl)
+{
+	char *cp = malloc(len + 1);
+	if (!cp) { snprintf(err, errl, "oom"); return -1; }
+	memcpy(cp, json, len);
+	cp[len] = 0;
+	pol_defaults();
+	int rc = pol_load_buf(cp, len);
+	free(cp);
+	if (rc != 0)
+		snprintf(err, errl, "parse error (expect full policy dump format)");
+	return rc == 0 ? 0 : -1;
+}
+
+int pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl)
+{
+	jval *r = json_parse(json, len);
+	if (!r) { snprintf(err, errl, "bad json"); return -1; }
+	uint32_t id = (uint32_t)jnum(r, "rule_id", 0);
+	void *found = NULL;
+	int is_host = 0;
+	for (int i = 0; !found && i < g_pol.n_apps; i++)
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
+			if (g_pol.apps[i].hosts[h].rule_id == id) {
+				found = &g_pol.apps[i].hosts[h]; is_host = 1; break;
+			}
+	for (int i = 0; !found && i < g_pol.n_ipr; i++)
+		if (g_pol.ipr[i].rule_id == id) { found = &g_pol.ipr[i]; break; }
+	if (!found) { json_free(r); snprintf(err, errl, "rule_id not found"); return -1; }
+	long long v;
+	const char *d;
+	int en;
+	if (is_host) {
+		host_rule *hr = found;
+		if ((d = jstr(r, "desc"))) snprintf(hr->desc, sizeof hr->desc, "%s", d);
+		if ((v = jnum(r, "expires_ms", -1)) != -1) hr->expires_ms = v;
+		if ((v = jnum(r, "once_hits", -1)) != -1) hr->once_hits = (uint32_t)v;
+		if ((en = jbool(r, "enabled", -1)) != -1) hr->enabled = en;
+	} else {
+		ip_rule *ir = found;
+		if ((d = jstr(r, "desc"))) snprintf(ir->desc, sizeof ir->desc, "%s", d);
+		if ((v = jnum(r, "expires_ms", -1)) != -1) ir->expires_ms = v;
+		if ((v = jnum(r, "once_hits", -1)) != -1) ir->once_hits = (uint32_t)v;
+		if ((en = jbool(r, "enabled", -1)) != -1) ir->enabled = en;
+	}
+	g_dirty = 1;
+	json_free(r);
+	pol_apply_bpf();
+	return 0;
+}
+
+void pol_counts(int *total, int *active)
+{
+	int t = 0, a = 0;
+	for (int i = 0; i < g_pol.n_apps; i++) {
+		t += g_pol.apps[i].nhosts;
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
+			if (g_pol.apps[i].hosts[h].enabled)
+				a++;
+	}
+	t += g_pol.n_ipr;
+	for (int i = 0; i < g_pol.n_ipr; i++)
+		if (g_pol.ipr[i].enabled)
+			a++;
+	*total = t;
+	*active = a;
 }
 
 /* ---------- save ---------- */
@@ -357,8 +510,19 @@ void pol_json_dump(sbuf *o)
 					sb_printf(o, ", \"port\": %u", hr->port);
 				if (hr->expires_ms)
 					sb_printf(o, ", \"expires_ms\": %lld", hr->expires_ms);
+				if (!hr->enabled)
+					sb_puts(o, ", \"enabled\": false");
 				if (hr->hits)
 					sb_printf(o, ", \"hits\": %u", hr->hits);
+				if (hr->last_hit_ms)
+					sb_printf(o, ", \"last_hit_ms\": %lld", hr->last_hit_ms);
+				if (hr->once_hits)
+					sb_printf(o, ", \"once_hits\": %u", hr->once_hits);
+				if (hr->desc[0]) {
+					sb_puts(o, ", \"desc\": \"");
+					sb_putsz(o, hr->desc);
+					sb_puts(o, "\"");
+				}
 				sb_puts(o, " }");
 			}
 			sb_puts(o, " ]");
@@ -389,6 +553,19 @@ void pol_json_dump(sbuf *o)
 			sb_printf(o, ", \"port\": %u", r->port);
 		if (r->expires_ms)
 			sb_printf(o, ", \"expires_ms\": %lld", r->expires_ms);
+		if (!r->enabled)
+			sb_puts(o, ", \"enabled\": false");
+		if (r->hits)
+			sb_printf(o, ", \"hits\": %u", r->hits);
+		if (r->last_hit_ms)
+			sb_printf(o, ", \"last_hit_ms\": %lld", r->last_hit_ms);
+		if (r->once_hits)
+			sb_printf(o, ", \"once_hits\": %u", r->once_hits);
+		if (r->desc[0]) {
+			sb_puts(o, ", \"desc\": \"");
+			sb_putsz(o, r->desc);
+			sb_puts(o, "\"");
+		}
 		sb_puts(o, " }");
 		first = 0;
 		sb_puts(o, "\n");
@@ -463,6 +640,17 @@ int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl)
 		long long ttl = (long long)jnum(r, "ttl_ms", 0);
 		hr->expires_ms = ttl ? now_ms() + ttl : 0;
 		hr->rule_id = g_pol.next_rule_id++;
+		hr->enabled = jbool(r, "enabled", 1);
+		hr->once_hits = (uint32_t)jnum(r, "once_hits", 0);
+		hr->hits = 0;
+		hr->last_hit_ms = 0;
+		const char *d = jstr(r, "desc");
+		if (d)
+			snprintf(hr->desc, sizeof hr->desc, "%s", d);
+		long long exp = (long long)jnum(r, "expires_ms", 0);
+		if (exp)
+			hr->expires_ms = exp;
+		g_dirty = 1;
 		json_free(r);
 		pol_apply_bpf();
 		return 0;
@@ -488,6 +676,15 @@ int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl)
 		long long ttl = (long long)jnum(r, "ttl_ms", 0);
 		ir->expires_ms = ttl ? now_ms() + ttl : 0;
 		ir->rule_id = g_pol.next_rule_id++;
+		ir->enabled = jbool(r, "enabled", 1);
+		ir->once_hits = (uint32_t)jnum(r, "once_hits", 0);
+		const char *d = jstr(r, "desc");
+		if (d)
+			snprintf(ir->desc, sizeof ir->desc, "%s", d);
+		long long exp = (long long)jnum(r, "expires_ms", 0);
+		if (exp)
+			ir->expires_ms = exp;
+		g_dirty = 1;
 		json_free(r);
 		pol_apply_bpf();
 		return 0;
@@ -577,6 +774,8 @@ void pol_sweep(void)
 		}
 	}
 	pol_sweep_learn();
-	if (ch)
+	if (ch) {
+		g_dirty = 1;
 		pol_apply_bpf();
+	}
 }

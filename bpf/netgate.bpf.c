@@ -166,9 +166,10 @@ static __always_inline int decide(u32 uid, u32 dport_h, u32 fam_proto,
 	}
 
 	if (opts & OPT_DNS) {
-		reason = NG_EV_REDIR;
-		allow = 1; /* redirect itself always allowed; gate decides app */
-		goto out;
+		/* DNS to the gate is always allowed; the gate logs the query
+		 * itself (reason "dnsq") with name + raw payload, so no ring
+		 * event here — one record per query, not two. */
+		return 1;
 	}
 
 	if (fam == 4) {

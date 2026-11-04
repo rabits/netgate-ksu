@@ -47,6 +47,7 @@ int str2ip4(const char *s, uint32_t *raw_net);
 int str2ip6(const char *s, uint8_t a[16]);
 int run_sh(const char *cmd);
 int run_sh_out(const char *cmd, char *out, size_t on); /* popen->log, returns exit */
+int run_sh_stream(const char *cmd, void (*on_line)(char *, void *), void *ctx);
 
 /* ---------- json.c (tiny parser + builders used by pol.c) ---------- */
 typedef struct jval {
@@ -75,6 +76,10 @@ typedef struct {
 	long long expires_ms;  /* 0 = never */
 	uint32_t rule_id;
 	uint32_t hits;
+	int      enabled;      /* 0 = kept for stats, not fed to planes */
+	uint32_t once_hits;    /* budget: auto-disable after N hits; 0 = ∞ */
+	long long last_hit_ms;
+	char     desc[96];
 } host_rule;
 
 typedef struct {
@@ -99,10 +104,16 @@ typedef struct {
 	enum rule_action action;
 	long long expires_ms;
 	uint32_t rule_id;
+	uint32_t hits;
+	int      enabled;
+	uint32_t once_hits;
+	long long last_hit_ms;
+	char     desc[96];
 } ip_rule;
 
 typedef struct {
 	int mode_enforce;                 /* 0 monitor, 1 enforce */
+	int dns_open_default;             /* gate answers any app query (default 1) */
 	enum rule_action app_default;     /* default for uids w/o rule */
 	int prompt_timeout_ms;            /* ask hold window */
 	int on_timeout_allow;             /* 0 deny */
@@ -132,11 +143,16 @@ uint32_t pol_uid_of(const char *pkg);      /* 0xffffffff unknown */
 const char *pol_pkg_of_uid(uint32_t uid);  /* NULL unknown */
 int  pol_add_rule_json(const char *json, size_t len, char *err, size_t errl);
 int  pol_del_rule(const char *id_spec, char *err, size_t errl);
-void pol_sweep_learn(void);               /* expire learned IP entries */
+void pol_sweep_learn(void);
+void pol_sweep(void);               /* expire learned IP entries */
 int  pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
                    uint32_t *rule_id);    /* 1 matched */
 void pol_note_hits(uint32_t rule_id, uint32_t n);
 void pol_json_dump(sbuf *o);
+int  pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl);
+int  pol_import_json(const char *buf, size_t len, char *err, size_t errl);
+int  pol_take_dirty(void);
+void pol_counts(int *total, int *active);
 int  host_rule_match(const host_rule *hr, const char *name);
 
 /* learned ip->host mapping for event enrichment (dns.c feeds, mon.c reads) */
@@ -193,13 +209,20 @@ typedef struct {
 	char host[192];          /* learned ip->host or "" */
 	char ipstr[46];
 	char pkg[128];
+	uint8_t pay[76];           /* raw packet sample (DNS queries) */
+	uint16_t pay_len;
 } mon_evt;
 
 void mon_init(void);
 void mon_push(const struct ng_event *e);
 void mon_json(sbuf *o, long long since_ms, int limit);
 void mon_stats_json(sbuf *o);
-void mon_flush_file(const char *path);              /* append to jsonl */
+void mon_agg_json(sbuf *o, long long since_ms);
+void bp_harvest_hits(void);
+void mon_note_payload(uint32_t uid, const char *host, const uint8_t *pay,
+                      uint16_t len);
+void mon_flush_file(const char *path);
+void mon_clear(void);              /* append to jsonl */
 
 /* prompts (ask-hold decisions) */
 typedef struct prompt {
@@ -236,6 +259,7 @@ typedef struct {
 	int desired_wifi, desired_mobile;
 	char sim_state[32];
 } radio_state;
+int  g_radio_snap_airplane_on(void);
 void radio_poll(void);                 /* refresh from settings/props */
 void radio_get(radio_state *st);
 void radio_mark_desired(const char *what, int on);
@@ -248,10 +272,15 @@ void radio_bind_watch(void);
 int  radio_unlock_run(int timeout_s, const char *desired_path);
 void radio_reconcile(const char *desired_path);
 
+/* ---------- sync.c ---------- */
+void sync_scan(void);
+int  sync_now(void);
+
 /* ---------- api.c ---------- */
 int  api_start(const char *sockpath);
 int  ctl_run(const char *sockpath, const char *method, const char *body);
 void api_accept(void);
+int  api_http_drain(void);
 void api_handle_conn(int fd);
 void api_stop(void);
 

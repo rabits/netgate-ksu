@@ -116,6 +116,8 @@ void radio_mark_desired(const char *what, int on)
 	else if (!strcmp(what, "airplane")) g_radio.desired_airplane_off = !on;
 }
 
+int g_radio_snap_airplane_on(void) { return g_radio.airplane_on; }
+
 void radio_get(radio_state *st)
 {
 	radio_poll();
@@ -208,10 +210,14 @@ void radio_bind_watch(void)
 	if (stat("/data/adb/modules/netgate_ksu/state/mounted", &st) != 0)
 		return; /* binds were never established this boot */
 	char out[256];
-	int rc = run_sh_out("grep -c ' /data/system/users/0/settings_global.xml ' "
-	                    "/proc/1/mounts 2>/dev/null || grep -c settings_global.xml /proc/mounts", out, sizeof out);
-	if (rc == 0 && out[0] != '0' && out[0] != '\n' && out[0] != '\0')
-		return; /* still shadowed */
+	/* all four targets must be shadowed — a partial bind set (one target
+	 * stolen) leaves the framework writing to the real file unshielded */
+	int rc = run_sh_out(
+		"grep -cE ' /data/(system/users/0/settings_(global|secure|system)"
+		"\\.xml|property/persistent_properties) ' /proc/1/mounts "
+		"2>/dev/null", out, sizeof out);
+	if (rc == 0 && out[0] >= '4')
+		return; /* fully shadowed */
 	ng_log("bind-pin lost — remounting (watchdog)");
 	run_sh("dmesg 2>/dev/null | grep -iE 'unmount|vold|apexd' | tail -3 "
 	       ">> /data/adb/netgate_ksu/theft.log");
@@ -255,8 +261,11 @@ void radio_reconcile(const char *desired_path)
 	int want_ap_on = !g_radio.desired_airplane_off,
 	    want_wf = g_radio.desired_wifi, want_mb = g_radio.desired_mobile;
 	static int stable_hits;
-	int miss = (ap != want_ap_on) ||
-	           (want_ap_on == 0 && wf != want_wf) ||
+	/* WiFi may legitimately ride airplane mode ON (user enables WiFi while
+	 * offline) — restore it under airplane too. Cellular cannot: the radio
+	 * is hardware-gated by airplane mode, so its state is only meaningful
+	 * with airplane OFF. */
+	int miss = (ap != want_ap_on) || (wf != want_wf) ||
 	           (want_ap_on == 0 && mb != want_mb);
 	if (!miss) {
 		if (stable_hits < 2) stable_hits++; /* two agreeing reads */
@@ -278,12 +287,10 @@ void radio_reconcile(const char *desired_path)
 		                                      * swallowed */
 		return;
 	}
-	if (want_ap_on == 0) {
-		if (wf != want_wf)
-			radio_set("wifi", want_wf);
-		if (mb != want_mb)
-			radio_set("mobile", want_mb);
-	}
+	if (wf != want_wf)
+		radio_set("wifi", want_wf);
+	if (want_ap_on == 0 && mb != want_mb)
+		radio_set("mobile", want_mb);
 }
 
 int radio_reconciled_stable(void)

@@ -22,8 +22,13 @@ netfilter OUTPUT
 netgated (this module's daemon)
   ├─ DNS gate on 127.0.0.1/:1:53 (udp+tcp): per-query policy, learning,
   │  upstream forwarding (exempt via socket cookie)
-  ├─ API: unix socket /data/adb/netgate_ksu/api.sock (netgated ctl)
-  │  and HTTP 127.0.0.1:50240/api/<method>?t=<token> (WebUI)
+  ├─ API: unix socket /data/adb/netgate_ksu/api.sock (netgated ctl) — the
+  │  production transport (ksu.exec in the SU app). HTTP fallback at
+  │  127.0.0.1:50240/api/<method>?t=<token> for plain browsers: one forked
+  │  child per connection forwards every call to the unix socket, so a
+  │  stalled browser request can never touch the main loop (the Honor
+  │  kernel's event_class_tcp probe busy-spins when a netfilter change and
+  │  a TCP send share a process — children therefore proxy, never route).
   └─ watchdog: re-attach, rebuild DD, PANIC→airplane-on after 3 failures
 ```
 
@@ -36,8 +41,49 @@ egress return-0. Modem-side stacks (IMS/OMA-DM) never traverse the HLOS.
 `/data/property/persistent_properties` and the settings XMLs *before* the
 framework starts writing, so the real `/data` keeps saying "airplane on" no
 matter what happens during the session. A runtime crash/reboot therefore
-lands back in airplane mode. `restore_network.sh` (post-boot) drops the binds
-after verifying the on-disk baselines are untouched.
+lands back in airplane mode.
+
+The on-disk state is **triple-locked**: `persist.radio.airplane_mode_on=true`
+(init-enforced), plus the ABX value bytes `airplane_mode_on=1`,
+`wifi_on=0`, `mobile_data=0` in the real `settings_global.xml`. The byte pins
+matter because Android persists "user enabled WiFi while airplane was on"
+(`airplane_mode_toggleable_radios` includes wifi) and would otherwise restore
+that WiFi at boot — before this module exists. Both pins run twice: in
+`mount_netgate.sh` before the binds go up (self-healing any drift, logged as
+`re-pin:`), and inside every shadow sync write-back. Radios therefore come up
+**only** via `radio_reconcile` after the firewall is authoritative; measured
+on-device: `Wi-Fi is disabled` held from boot until +52 s (daemon up at
++47 s, association at +52 s). The prop side is sanitized on every sync
+write-back (`resetprop -p` while the bind is momentarily down), because the
+framework otherwise persists `false` after an airplane-off session and the
+*next* boot skips airplane mode — the exact bug this closes. WiFi enabled *while* airplane mode is on is a
+legitimate desired state and is restored under airplane after reboot
+(cellular cannot be — it is hardware-gated by airplane mode).
+
+## Rule statistics
+
+Verdict entries in `map_pol4/6` carry per-rule hit counters that the hooks
+increment in-kernel; the daemon folds them into the userspace policy every
+5 s (delta-tracking, adopting pre-restart totals). Host-rule hits are also
+counted at the DNS gate the moment a covered name is resolved — that is the
+rule's actual job, and later connects may legitimately attribute to learned
+entries. The monitor's **ⓘ details** modal shows the raw packet sample for
+gate-observed queries (`dnsq` events carry up to 76 bytes: hexdump + parsed
+qname/class), or states plainly that a connect attempt has no payload.
+DNS to the gate is allowed for everyone by default (`dns_open_default`,
+Settings tab) — it leaks no data (connections still require rules) and keeps
+name resolution working without per-app DNS rules; the gate's own upstream
+servers are implicit-allow (uid-wildcard, proto-any map entries), so you
+never have to hand-allow 8.8.8.8.
+
+## Factory reset
+
+WebUI → Settings → **Reset everything** (`ctl factory.reset`): replaces the
+runtime policy with the shipped minimum (enforce, deny, 3 system hosts),
+clears monitor/events/stats/learned-DNS/prompts, switches radios to
+airplane-ON + WiFi/LTE-off and records that as the desired state, then syncs
+the re-pinned files to real `/data`. Bind pins and module flags are kept.
+The device comes back boot-in-airplane, protected by default.
 
 ## Files
 
