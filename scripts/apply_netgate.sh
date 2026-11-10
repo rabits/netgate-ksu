@@ -44,7 +44,7 @@ if daemon_running; then
 fi
 
 # 3) Start daemon (it installs BPF + iptables BEFORE anything can talk)
-nohup "$MODDIR/bin/netgated" serve \
+setsid nohup "$MODDIR/bin/netgated" serve \
   --bpf "$MODDIR/bpf/netgate.bpf.o" \
   --bpf2 "$MODDIR/bpf/netgate_obs.bpf.o" \
   --policy "$RUNDIR/policy.json" \

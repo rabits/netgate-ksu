@@ -25,6 +25,45 @@
 int radio_reconciled_stable(void);
 static radio_state g_radio = { 1, 0, 0, 1, 0, 0, "ABSENT" };
 
+static int g_autounlock = 1;
+static const char *g_dp;                 /* desired path for immediate persist */
+static int g_prev_ap, g_prev_wf, g_prev_mb, g_prev_valid;
+static long long g_cand_since;           /* candidate (post-transition) age base */
+static int g_cand_ap, g_cand_wf, g_cand_mb;
+static int g_restored;   /* the ONE boot restore has completed (or gave up) */
+static long long g_toggleable_try;
+
+/* Runtime session needs the "wifi" token back in the toggleable list
+ * whenever WiFi is (or should be) part of the state — ConnectivityService
+ * clamps WiFi off within seconds under airplane mode without it. Writes
+ * land on the tmpfs shadow; the hand-off sanitizer strips the token again,
+ * so the REAL files stay relight-proof for the next boot. */
+static void ensure_wifi_toggleable(void)
+{
+	extern long long now_ms(void);
+	long long now = now_ms();
+	if (g_toggleable_try && now - g_toggleable_try < 30000)
+		return;
+	g_toggleable_try = now;
+	run_sh("settings put global airplane_mode_toggleable_radios "
+	       "bluetooth,wifi >/dev/null 2>&1 || true");
+}
+static long long g_conf_checked;
+extern int conf_flag(const char *key, int dflt); /* util.c */
+static void conf_refresh(void)
+{
+	extern long long now_ms(void);
+	long long now = now_ms();
+	if (g_conf_checked && now - g_conf_checked < 5000)
+		return;
+	g_conf_checked = now;
+	g_autounlock = conf_flag("AUTO_UNLOCK", 1);
+}
+extern long long now_ms(void);
+static long long g_last_issue_ms;   /* stamped by every radio we apply */
+static long long g_start_ms;        /* first use: init lazily in poll */
+static int g_tracked_adopt;         /* user change adopted, needs persist */
+
 static int settings_get_int(const char *name, int dflt)
 {
 	char cmd[160], out[64];
@@ -52,8 +91,26 @@ void radio_load_desired(const char *path)
 {
 	char *buf;
 	size_t len = 0;
-	if (read_file(path, &buf, &len) < 0)
+	if (read_file(path, &buf, &len) < 0) {
+		/* First boot under the module (or state wiped): synthesize the
+		 * desired state from config/unlock.conf defaults and persist it,
+		 * so the tick reconciler — not just service.sh's one-shot unlock
+		 * step — converges the radios even if that step races a slow
+		 * ConnectivityService. */
+		char *cf = NULL;
+		if (read_file("/data/adb/modules/netgate_ksu/config/unlock.conf",
+		              &cf, NULL) >= 0 && cf) {
+			if (strstr(cf, "UNLOCK_NETWORK=1"))
+				g_radio.desired_airplane_off = 1;
+			if (strstr(cf, "UNLOCK_WIFI=1"))
+				g_radio.desired_wifi = 1;
+			if (strstr(cf, "UNLOCK_MOBILE=1"))
+				g_radio.desired_mobile = 1;
+			free(cf);
+			radio_save_desired(path);
+		}
 		return;
+	}
 	jval *j = json_parse(buf, len);
 	free(buf);
 	if (!j)
@@ -95,17 +152,79 @@ void radio_poll(void)
 	 * the radios are set to IS the desired state for next boot. Frozen
 	 * while boot-locked exists (boot pipeline forces airplane on before
 	 * unlocking to the real desired state). */
-	if (!radio_reconciled_stable())
-		return; /* intent tracking only once radios sit at desired, quietly */
-	int want_off = !g_radio.airplane_on;
-	if (want_off != g_radio.desired_airplane_off ||
-	    g_radio.wifi_on != g_radio.desired_wifi ||
-	    g_radio.mobile_on != g_radio.desired_mobile) {
-		ng_log("desired: tracking sync %d/%d/%d -> live", want_off,
-		       g_radio.wifi_on, g_radio.mobile_on);
-		g_radio.desired_airplane_off = want_off;
-		g_radio.desired_wifi = g_radio.wifi_on;
-		g_radio.desired_mobile = g_radio.mobile_on;
+	conf_refresh();
+	/* Transition-based intent tracking (user spec: "only monitors to save
+	 * if changed"). We persist a new desired ONLY when the observed radio
+	 * state CHANGED by itself (we did not issue it) and the post-change
+	 * value then remains stable ~12 s. Pure mismatches against an old
+	 * disk desired are never adopted during the restore window — that is
+	 * exactly what we are about to fix. Adopting on transitions makes the
+	 * user's click durable even under a quick reboot (observed 2026-11-10:
+	 * click -> CS clamp 4 s later -> reboot -> adoption-of-clamp lost the
+	 * click); the click itself is adopted and saved within one sweep, the
+	 * transient clamp-back cannot re-overwrite it unless it too persists.
+	 */
+	int changed_by_user = 0;
+	if (!g_prev_valid) {
+		g_prev_ap = g_radio.airplane_on;
+		g_prev_wf = g_radio.wifi_on;
+		g_prev_mb = g_radio.mobile_on;
+		g_prev_valid = 1;
+		g_cand_since = 0;
+	} else if (!g_last_issue_ms || now_ms() - g_last_issue_ms > 20000) {
+		if (g_radio.airplane_on != g_prev_ap ||
+		    g_radio.wifi_on != g_prev_wf ||
+		    g_radio.mobile_on != g_prev_mb) {
+			changed_by_user = 1;
+			g_prev_ap = g_radio.airplane_on;
+			g_prev_wf = g_radio.wifi_on;
+			g_prev_mb = g_radio.mobile_on;
+		}
+	}
+	if (changed_by_user) {
+		g_cand_since = 0; /* new transition restarts the settle timer */
+	} else if (g_last_issue_ms && now_ms() - g_last_issue_ms <= 20000) {
+		g_cand_since = 0; /* our own churn: prev below refreshes silently */
+	}
+	if (g_cand_since == 0 && !changed_by_user) {
+		g_cand_ap = g_prev_ap; g_cand_wf = g_prev_wf; g_cand_mb = g_prev_mb;
+		g_cand_since = now_ms();
+	}
+	/* settle window: after the restore completed (stable baseline exists)
+	 * 12 s suffices; during the boot window require 30 s so framework
+	 * pre-unlock churn cannot poison the one restore */
+	long long settle = g_restored ? 12000 : 30000;
+	if (changed_by_user) {
+		g_cand_ap = g_radio.airplane_on;
+		g_cand_wf = g_radio.wifi_on;
+		g_cand_mb = g_radio.mobile_on;
+		g_cand_since = now_ms();
+	} else if (g_cand_since &&
+	           now_ms() - g_cand_since >= settle &&
+	           (g_radio.airplane_on != g_cand_ap ||
+	            g_radio.wifi_on != g_cand_wf ||
+	            g_radio.mobile_on != g_cand_mb)) {
+		g_cand_ap = g_radio.airplane_on;
+		g_cand_wf = g_radio.wifi_on;
+		g_cand_mb = g_radio.mobile_on;
+		g_cand_since = now_ms();
+	} else if (g_cand_since &&
+	           now_ms() - g_cand_since >= settle) {
+		int want_off = !g_cand_ap;
+		if (want_off != g_radio.desired_airplane_off ||
+		    g_cand_wf != g_radio.desired_wifi ||
+		    g_cand_mb != g_radio.desired_mobile) {
+			ng_log("desired: tracking %d/%d/%d -> live", want_off,
+			       g_cand_wf, g_cand_mb);
+			g_radio.desired_airplane_off = want_off;
+			g_radio.desired_wifi = g_cand_wf;
+			g_radio.desired_mobile = g_cand_mb;
+			if (g_dp)
+				radio_save_desired(g_dp); /* immediate persist */
+			if (g_radio.desired_wifi)
+				ensure_wifi_toggleable();
+		}
+		g_cand_since = 0; /* one adoption per transition */
 	}
 }
 
@@ -141,6 +260,8 @@ int radio_set(const char *what, int on)
 		return -1;
 	}
 	int rc = run_sh(cmd);
+	g_last_issue_ms = now_ms();
+	g_autounlock = 1; /* user acted through us: adopt-tracking on this session */
 	radio_poll();
 	return rc;
 }
@@ -252,45 +373,92 @@ void radio_bind_watch(void)
  * demands 60 s of issue-quiet so transient states cannot poison desired.
  */
 static int g_reconciled;
-static long long g_last_issue_ms;
 
 void radio_reconcile(const char *desired_path)
 {
+	g_dp = desired_path;
 	radio_poll();
 	int ap = g_radio.airplane_on, wf = g_radio.wifi_on, mb = g_radio.mobile_on;
 	int want_ap_on = !g_radio.desired_airplane_off,
 	    want_wf = g_radio.desired_wifi, want_mb = g_radio.desired_mobile;
+	if (!g_autounlock) { want_ap_on = 1; want_wf = 0; want_mb = 0; }
 	static int stable_hits;
 	/* WiFi may legitimately ride airplane mode ON (user enables WiFi while
 	 * offline) — restore it under airplane too. Cellular cannot: the radio
 	 * is hardware-gated by airplane mode, so its state is only meaningful
 	 * with airplane OFF. */
+	int sim_present = strstr(g_radio.sim_state, "READY") ||
+	                strstr(g_radio.sim_state, "LOADED");
 	int miss = (ap != want_ap_on) || (wf != want_wf) ||
-	           (want_ap_on == 0 && mb != want_mb);
+	           (want_ap_on == 0 && mb != want_mb && sim_present);
+	if (!g_start_ms)
+		g_start_ms = now_ms();
+	extern long long now_ms(void);
+	if (g_tracked_adopt) {
+		/* persist an adoption from monitoring (any phase) */
+		g_tracked_adopt = 0;
+		radio_save_desired(desired_path);
+	}
+	/* The module touches radios exactly once per boot: it restores the
+	 * saved session state (bounded retries, because ConnectivityService
+	 * re-asserts airplane early in boot). After that window the user is
+	 * sovereign — radio_poll only monitors and adopts changes into
+	 * desired for the NEXT boot. Explicit user actions via our own UI
+	 * call radio_redrive() and re-enter the (bounded) apply loop. */
+	if (g_restored)
+		return;
+	if (now_ms() - g_start_ms > 120000) {
+		g_restored = 1; /* window closed: monitoring from here on */
+		radio_save_desired(desired_path);
+		ng_log("radio: restore window closed — monitoring only");
+		return;
+	}
 	if (!miss) {
 		if (stable_hits < 2) stable_hits++; /* two agreeing reads */
-		if (!g_reconciled && stable_hits >= 2) {
+		if (stable_hits >= 2) {
 			g_reconciled = 1;
+			g_restored = 1;
 			unlink("/data/adb/netgate_ksu/boot-locked"); /* legacy marker */
 			radio_save_desired(desired_path);
-			ng_log("radio: reconciled to desired (saved)");
-			stable_hits = 2;
+			ng_log("radio: restored/confirmed desired once — monitoring");
+			if (g_radio.desired_wifi)
+				ensure_wifi_toggleable();
 		}
 		return;
 	}
 	stable_hits = 0;
+	if (want_wf && ap)
+		ensure_wifi_toggleable(); /* enable will be clamped without the token */
 	g_reconciled = 0;
 	if (ap != want_ap_on) {
-		radio_set("airplane", want_ap_on);   /* one toggle per pass: an
-		                                      * enable issued while CS is
-		                                      * mid-airplane-transition is
-		                                      * swallowed */
+		if (want_ap_on == 0) {
+			/* Belt & braces: `cmd connectivity` races ConnectivityService
+			 * startup early in boot and its no-op leaves svc wifi blocked
+			 * by the airplane radio gate. The settings write goes through
+			 * the provider, which CS observes (canonical Settings-app
+			 * path); the broadcast nudges legacy listeners. */
+			run_sh("cmd connectivity airplane-mode disable >/dev/null 2>&1 || true");
+			run_sh("settings put global airplane_mode_on 0 >/dev/null 2>&1 || true");
+			run_sh("am broadcast -a android.intent.action.AIRPLANE_MODE "
+			       "--ez state false >/dev/null 2>&1 || true");
+			g_last_issue_ms = now_ms();
+			radio_poll();
+		} else {
+			radio_set("airplane", want_ap_on);
+		}
 		return;
 	}
 	if (wf != want_wf)
 		radio_set("wifi", want_wf);
 	if (want_ap_on == 0 && mb != want_mb)
 		radio_set("mobile", want_mb);
+}
+
+void radio_redrive(void)
+{
+	g_restored = 0;
+	g_start_ms = now_ms();
+	g_reconciled = 0;
 }
 
 int radio_reconciled_stable(void)

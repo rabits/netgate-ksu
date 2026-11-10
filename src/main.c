@@ -194,7 +194,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		return 0;
 	}
 	if (!strcmp(method, "unlock")) {
-		sb_printf(o, "{\"ok\":%s}", radio_unlock_run(40, g_desired_path) == 0 ? "true" : "false");
+		sb_printf(o, "{\"ok\":%s}", radio_unlock_run(5, g_desired_path) == 0 ? "true" : "false");
 		return 0;
 	}
 	if (!strcmp(method, "mode")) {
@@ -232,7 +232,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		const char *what = j ? jstr(j, "what") : NULL;
 		int on = j ? jbool(j, "on", -1) : -1;
 		int rc = what && on >= 0 ? radio_set(what, on) : -1;
-		if (rc == 0) radio_mark_desired(what, on); /* explicit intent wins */
+		if (rc == 0) { radio_mark_desired(what, on); radio_redrive(); } /* explicit intent wins */
 		radio_save_desired(g_desired_path);
 		if (rc == 0)
 			unlink("/data/adb/netgate_ksu/boot-locked"); /* manual = settled */
@@ -306,10 +306,6 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		if (p)
 			since = atoll(p + 6);
 		mon_agg_json(o, since);
-		return 0;
-	}
-	if (!strcmp(method, "sync")) {
-		sb_printf(o, "{\"ok\":true,\"propagated\":%d}", sync_now());
 		return 0;
 	}
 	if (!strcmp(method, "flags")) {
@@ -387,8 +383,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		radio_mark_desired("mobile", 0);
 		radio_mark_desired("airplane", 1);
 		radio_save_desired(g_desired_path);
-		sync_now(); /* push re-pinned tmpfs state (airplane=1) to real /data */
-		ng_log("api: factory reset — minimum policy, radios off, pins synced");
+		radio_redrive();
+		ng_log("api: factory reset — minimum policy, radios off, desired updated");
 		sb_puts(o, "{\"ok\":true}");
 		return 0;
 	}
@@ -479,6 +475,9 @@ int cmd_serve(void)
 		sigfd = signalfd(-1, &mask, SFD_CLOEXEC);
 		add_fd(ep, sigfd);
 	}
+	/* A ctl/http peer vanishing mid-write must not kill the firewall;
+	 * exec helpers restore SIG_DFL in their child (util.c). */
+	signal(SIGPIPE, SIG_IGN);
 	tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	struct itimerspec its = {
 		.it_interval = { .tv_sec = 1 },
@@ -578,7 +577,6 @@ int cmd_serve(void)
 			radio_bind_watch();
 			radio_reconcile(g_desired_path);
 			bp_harvest_hits();
-			sync_scan();
 			api_http_drain();
 			if (pol_take_dirty()) {
 				pol_save(g_policy_path);
@@ -755,6 +753,8 @@ int main(int argc, char **argv)
 		printf("netgated 1.0.0\n");
 		return 0;
 	}
+	if (argc >= 3 && !strcmp(argv[1], "sanitize"))
+		return ng_abx_secure_file(argv[2]) < 0 ? 1 : 0;
 	if (argc >= 2 && !strcmp(argv[1], "detach")) {
 		fw_remove();
 		bp_detach_all("/sys/fs/cgroup");

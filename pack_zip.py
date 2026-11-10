@@ -32,7 +32,7 @@ def main() -> int:
     if not OUT.is_dir():
         print("run build.sh first", file=sys.stderr)
         return 1
-    needed = ["module.prop", "customize.sh", "service.sh", "bin/netgated",
+    needed = ["module.prop", "customize.sh", "system.prop", "service.sh", "bin/netgated",
               "bpf/netgate.bpf.o", "config/policy.json", "webroot/index.html"]
     have = {str(f) for f in walk()}
     miss = [n for n in needed if n not in have]

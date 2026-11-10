@@ -122,6 +122,7 @@ typedef struct {
 	long long cache_ttl_floor;        /* min TTL seconds, default 60 */
 	int learn_allow;                  /* dns answers auto-install tmp allows (ask-mode glue) */
 
+
 	app_rule apps[NG_MAX_APPS];
 	int n_apps;
 	ip_rule ipr[NG_MAX_IPRULES];
@@ -273,8 +274,9 @@ int  radio_unlock_run(int timeout_s, const char *desired_path);
 void radio_reconcile(const char *desired_path);
 
 /* ---------- sync.c ---------- */
-void sync_scan(void);
-int  sync_now(void);
+int  ng_abx_secure_file(const char *path);
+int  conf_flag(const char *key, int dflt);
+void radio_redrive(void);
 
 /* ---------- api.c ---------- */
 int  api_start(const char *sockpath);

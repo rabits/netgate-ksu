@@ -27,6 +27,14 @@ TARGETS="$STATE_DIR/bind_targets"
 BASELINE="$STATE_DIR/baseline_md5"
 MARKER="$STATE_DIR/mounted"
 
+mkdir -p "$STATE_DIR"
+if [ -n "${NG_SINGLE_OK:-}" ]; then
+  : # merge mode: keep existing entries, refresh per-bind below
+else
+  : >"$TARGETS"
+  : >"$BASELINE"
+fi
+
 # Prop file: pin the airplane boot guarantee deterministically. ksu's
 # resetprop writes init's own TLV serialization (verified on-device:
 # type 0x12 + len + "true"), so this both survives and is read back as
@@ -44,20 +52,26 @@ if [ -f /data/property/persistent_properties ]; then
     ng_log "WARN: prop re-pin failed (next boot may skip airplane)"
   fi
 fi
-SG=/data/system/users/0/settings_global.xml
-_pinxml() { # file key want-char
-  _o=$(grep -abo "$2" "$1" 2>/dev/null | head -1 | cut -d: -f1)
-  [ -n "$_o" ] || return 0
-  _L=$((O0 + 0)); _l=${#2}
-  printf "$3" | dd of="$1" bs=1 seek=$(($_o + _l + 4)) count=1 conv=notrunc status=none 2>/dev/null
-}
-if [ -f "$SG" ]; then
-  _b=$(md5sum "$SG" | cut -c1-32)
-  _pinxml "$SG" airplane_mode_on 1
-  _pinxml "$SG" wifi_on 0
-  _pinxml "$SG" mobile_data 0
-  _a=$(md5sum "$SG" | cut -c1-32)
-  if [ "$_b" != "$_a" ]; then sync; ng_log "re-pin: real settings radio bytes (airplane=1 wifi=0 mobile=0)"; fi
+# Ensure the boot-in-airplane default for the NEXT boot natively: the
+# framework writes land in the REAL files, serialized by the provider
+# itself (settings XML is binary ABX whose offsets shift with provider
+# rewrites — byte surgery is unreliable; `settings put` always is).
+# ONCE PER BOOT ONLY: sync's propagate windows re-enter this script for
+# single-target re-binds; re-cutting radios there fights the reconciler
+# and makes the systemUI toggles flap (svc calls + settings writes every
+# ~15 s observed 2026-11-09). After the first pass, `desired.json` owns
+# the radios.
+SANMARK="/data/adb/netgate_ksu/sanitized_$(cat /proc/sys/kernel/random/boot_id)"
+if [ ! -f "$SANMARK" ]; then
+  settings put global airplane_mode_on 1 >/dev/null 2>&1 || true
+  settings put global wifi_on 0        >/dev/null 2>&1 || true
+  settings put global mobile_data 0    >/dev/null 2>&1 || true
+  settings put global airplane_mode_toggleable_radios location >/dev/null 2>&1 || true
+  svc wifi disable >/dev/null 2>&1 || true
+  svc data disable >/dev/null 2>&1 || true
+  rm -f /data/adb/netgate_ksu/sanitized_* 2>/dev/null || true
+  touch "$SANMARK" 2>/dev/null || true
+  ng_log "boot sanitize: airplane=1 wifi=0 mobile=0 (once per boot)"
 fi
 
 bind_one() {
@@ -133,3 +147,12 @@ for tgt in $(cat "$TARGETS" 2>/dev/null); do
   touch -r "$tgt" "$(dirname "$tgt")/.netgate_base" 2>/dev/null || true
 done
 ng_log "bind mounts ready ($n_bound/4 targets; missing files are OK if absent by design)"
+# The tmpfs shadow must grant wifi-under-airplane from now on: without the
+# token, ConnectivityService clamps the user's first WiFi click under
+# airplane mode (observed 2026-11-09: toggle reverts in seconds, and the
+# adoption that would repair it can never observe the change). The REAL
+# files keep `location` (boot sanitize wrote them pre-bind; the hand-off
+# sanitizer strips tokens again), so the next-boot relight guarantee is
+# untouched. Same for cell: harmless, hardware-gated anyway.
+settings put global airplane_mode_toggleable_radios bluetooth,wifi >/dev/null 2>&1 || true
+

@@ -274,6 +274,7 @@ static int pol_defaults(void)
 	g_pol.prompt_timeout_ms = 60000;
 	g_pol.on_timeout_allow = 0;
 	g_pol.learn_allow = 1;
+
 	g_pol.cache_ttl_floor = 60;
 	g_pol.next_rule_id = 1;
 	return 0;
@@ -296,6 +297,7 @@ static int pol_load_buf(char *buf, size_t len)
 	g_pol.cache_ttl_floor = (long long)jnum(root, "cache_ttl_floor", 60);
 
 	g_pol.dns_open_default = jbool(root, "dns_open_default", 1);
+
 jval *ups = jobj_get(root, "upstream_dns");
 	if (ups && ups->kind == 'A') {
 		for (jval *v = ups->child; v && g_pol.n_upstream < NG_MAX_UPSTREAM; v = v->next)

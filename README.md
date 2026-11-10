@@ -43,22 +43,30 @@ framework starts writing, so the real `/data` keeps saying "airplane on" no
 matter what happens during the session. A runtime crash/reboot therefore
 lands back in airplane mode.
 
-The on-disk state is **triple-locked**: `persist.radio.airplane_mode_on=true`
-(init-enforced), plus the ABX value bytes `airplane_mode_on=1`,
-`wifi_on=0`, `mobile_data=0` in the real `settings_global.xml`. The byte pins
-matter because Android persists "user enabled WiFi while airplane was on"
-(`airplane_mode_toggleable_radios` includes wifi) and would otherwise restore
-that WiFi at boot — before this module exists. Both pins run twice: in
-`mount_netgate.sh` before the binds go up (self-healing any drift, logged as
-`re-pin:`), and inside every shadow sync write-back. Radios therefore come up
-**only** via `radio_reconcile` after the firewall is authoritative; measured
-on-device: `Wi-Fi is disabled` held from boot until +52 s (daemon up at
-+47 s, association at +52 s). The prop side is sanitized on every sync
-write-back (`resetprop -p` while the bind is momentarily down), because the
-framework otherwise persists `false` after an airplane-off session and the
-*next* boot skips airplane mode — the exact bug this closes. WiFi enabled *while* airplane mode is on is a
-legitimate desired state and is restored under airplane after reboot
-(cellular cannot be — it is hardware-gated by airplane mode).
+The on-disk guarantee works without any background propagation:
+`mount_netgate.sh` sanitizes ONCE PER BOOT, before the binds go up —
+`settings put airplane_mode_on=1 / wifi_on=0 / mobile_data=0 /
+airplane_mode_toggleable_radios=location` (provider-native serialization;
+the toggleable list is what made Honor relight WiFi *under* airplane mode
+at boot) plus `resetprop -p persist.radio.airplane_mode_on=true`. From that
+moment the REAL files keep the secured snapshot for the whole session:
+framework writes land on the tmpfs shadow, and there is deliberately **no
+15 s propagation loop** (removed as unreliable — see
+firewalls/NETGATE_KSU_FINDINGS.md). When the module is disabled or
+unmounted, the hand-off flush writes the session copy to the real files
+exactly once, stripping the radio trio via the structural ABX sanitizer
+(`netgated sanitize`) so the next boot stays guarded.
+
+**Radio lifecycle (restore-once model):** at boot the daemon applies the saved session state
+exactly once — bounded retries for up to 120 s, because ConnectivityService re-asserts airplane
+mode early in boot. After that single restore the module never touches the radios again:
+you are sovereign. Changes made in the Android UI are monitored, and after 60 s of quiet
+(not caused by our own command) adopted into `desired.json` as the state to restore on the
+next boot. Buttons in this WebUI act immediately and re-enter the bounded apply loop (and
+auto-repair `airplane_mode_toggleable_radios`, without which ConnectivityService clamps WiFi
+off within seconds when it rides airplane mode). The only override is PANIC: if the firewall
+anchor dies, airplane is forced ON. With `AUTO_UNLOCK=0` the boot restore is skipped (hard
+mode: boot completes airplane-ON); user actions are still adopted and persisted.
 
 ## Rule statistics
 
@@ -81,8 +89,7 @@ never have to hand-allow 8.8.8.8.
 WebUI → Settings → **Reset everything** (`ctl factory.reset`): replaces the
 runtime policy with the shipped minimum (enforce, deny, 3 system hosts),
 clears monitor/events/stats/learned-DNS/prompts, switches radios to
-airplane-ON + WiFi/LTE-off and records that as the desired state, then syncs
-the re-pinned files to real `/data`. Bind pins and module flags are kept.
+airplane-ON + WiFi/LTE-off and records that as the desired state. Bind pins and module flags are kept.
 The device comes back boot-in-airplane, protected by default.
 
 ## Files

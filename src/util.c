@@ -393,3 +393,106 @@ int run_sh_stream(const char *cmd, void (*on_line)(char *ln, void *ctx),
 	waitpid(pid, &st, 0);
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
+
+#include <fcntl.h>
+/*
+ * Android ABX serializes each string as u16 tag 0x002f, u16 role, u16
+ * length, bytes. For <setting> elements: role 4 = name, role 5 = value,
+ * role 6 = package. The radio trio must read secured (airplane=1,
+ * wifi=0, mobile_data=0) in the REAL files at all times so a cold boot
+ * never starts with live radios before the firewall exists; the tmpfs
+ * session copy keeps whatever the user's desired state is. Values are
+ * single ASCII chars, so we rewrite in place — no chunk lengths move,
+ * no serialization assumptions beyond the role tags. Verified byte-level
+ * against provider output 2026-11-09 (layout-independent unlike offset
+ * arithmetic over grep positions, which broke once already).
+ */
+static const struct { const char *key; char want; int dewifi; } ng_radio[] = {
+	{ "airplane_mode_on", '1', 0 }, { "wifi_on", '0', 0 },
+	{ "mobile_data", '0', 0 },
+	/* Honor restores "wifi under airplane" at boot from this list (value 2
+	 * + live radio before the module exists). Neutralize wifi/cell tokens
+	 * in place ("none") for any length — the list syntax is free-form. */
+	{ "airplane_mode_toggleable_radios", 0, 1 },
+};
+int ng_abx_secure_file(const char *path)
+{
+	char *raw = NULL;
+	size_t n = 0;
+	if (read_file(path, &raw, &n) < 0 || n < 8) { free(raw); return -1; }
+	unsigned char *buf = (unsigned char *)raw;
+	int patched = 0, found = 0;
+	for (size_t k = 0; k < sizeof ng_radio / sizeof ng_radio[0]; k++) {
+		size_t kl = strlen(ng_radio[k].key);
+		for (long i = 0; i + 6 + (long)kl <= n; i++) {
+			if (buf[i] != 0x2f || buf[i + 1] != 0x00 ||
+			    buf[i + 2] != 0x04 || buf[i + 3] != 0x00 ||
+			    (buf[i + 4] | (buf[i + 5] << 8)) != (int)kl ||
+			    memcmp(buf + i + 6, ng_radio[k].key, kl))
+				continue;
+			found++;
+			long v = i + 6 + (long)kl;
+			if (v + 6 > n || buf[v] != 0x2f || buf[v + 1] != 0x00 ||
+			    buf[v + 2] != 0x05 || buf[v + 3] != 0x00)
+				continue;
+			int vl = buf[v + 4] | (buf[v + 5] << 8);
+			long vb = v + 6;
+			if (vb + vl > n) continue;
+			if (!ng_radio[k].dewifi) {
+				if (vl == 1 &&
+				    buf[vb] != (unsigned char)ng_radio[k].want) {
+					buf[vb] = (unsigned char)ng_radio[k].want;
+					patched++;
+				}
+			} else {
+				for (int q = 0; q + 4 <= vl; q++) {
+					char lo = (char)(buf[vb + q] | 0x20),
+					     l1 = (char)(buf[vb + q + 1] | 0x20);
+					if ((lo == 'w' && l1 == 'i') ||
+					    (lo == 'c' && l1 == 'e')) {
+						memcpy(buf + vb + q, "none", 4);
+						patched++;
+					}
+				}
+			}
+		}
+	}
+	if (patched) {
+		int fd = open(path, O_WRONLY);
+		if (fd >= 0) {
+			if (write(fd, buf, (size_t)n) != n) patched = -patched;
+			close(fd);
+		} else patched = -1;
+	} else if (found && !patched) {
+		/* already secure */
+	}
+	free(buf);
+	return patched;
+}
+
+/* module.conf KEY lookup ("1"/"0"); dflt when file/key missing or malformed */
+int conf_flag(const char *key, int dflt)
+{
+	char *buf;
+	size_t len;
+	if (read_file("/data/adb/modules/netgate_ksu/config/module.conf",
+	              &buf, &len) < 0)
+		return dflt;
+	int rc = dflt;
+	char *line = buf;
+	size_t kl = strlen(key);
+	while (line && *line) {
+		char *nl = strchr(line, '\n');
+		if (nl) *nl = 0;
+		char *eq = strchr(line, '=');
+if (eq && !strncmp(line, key, kl) && line[kl] == '=' &&
+		    (kl == 0 || line[kl - 1] != 'x')) {
+			if (!strcmp(eq + 1, "1") || !strcmp(eq + 1, "0"))
+				rc = eq[1] == '1';
+			break;
+		}
+		line = nl ? nl + 1 : NULL;
+	}
+	free(buf);
+	return rc;
+}

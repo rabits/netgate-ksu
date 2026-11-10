@@ -50,8 +50,7 @@
     <div class="row"><div><b>Settings shadow</b>
       <div class="hint">Framework writes are absorbed on tmpfs so an unexpected reboot lands back in airplane mode. Legitimate changes are propagated to real <code>/data</code> automatically (airplane flag always re-pinned).</div></div></div>
     <div class="row" id="bindDots"></div>
-    <div class="row"><div id="syncInfo" class="muted"></div>
-      <button id="btnSync" class="sec" title="Push current settings values from the shadow copies into the real /data files right now (also runs automatically every 15 s).">Sync now</button></div>
+
   </div>
 </section>
 
@@ -119,6 +118,7 @@
     <div class="row"><label class="small"><input type="checkbox" id="inDnsOpen" checked
       title="Apps may always ask the local gate for names (queries are answered per policy or refused). Their actual connections still need rules — opening DNS leaks no data, only reveals which names an app looks up."/>
       Allow DNS to the local gate by default (recommended)</label></div>
+
     <div class="row"><div><b>Prompt hold timeout (ms)</b>
       <div class="hint">How long “ask” connections wait for your decision before being denied.</div></div>
       <input id="inTimeout" size="7"/></div>
@@ -193,11 +193,22 @@
       <li><b>ALLOW_RESTORE</b> — emergency: next boot stays in airplane even if desired=online.</li>
     </ul>
 
-    <h3>Settings shadow &amp; Sync</h3>
-    <p>While protected, framework settings writes land on tmpfs copies. The sync loop compares
-    content every 15 s and propagates real changes back to <code>/data</code> (your WiFi on/off,
-    display settings, app preferences persist!), then re-pins <code>airplane_mode_on=1</code>
-    so the next boot is still guarded. <b>Sync now</b> forces a pass.</p>
+    <h3>Settings shadow &amp; boot guarantee</h3>
+    <p>While protected, framework settings writes land on tmpfs copies — the REAL files keep the
+    airplane-first snapshot, so every boot starts with radios off even if the module never loads.
+    Session settings changes stay inside the shadow while the module runs (no periodic
+    propagation; it was removed as unreliable). When the module is disabled or uninstalled, the
+    hand-off flush writes the session copy out to the real files once — radio trio and the
+    airplane relight list are stripped, so the next boot is still guarded.</p>
+    <p><b>Radio sovereignty:</b> after the first 90 s of the daemon's life the module stops
+    forcing radios. Anything you toggle in the Android UI sticks, is adopted as the new desired
+    state (survives reboots), and is never silently switched back. The webui radio buttons
+    still act immediately (they mark intent explicitly). PANIC (firewall anchor dead) forces
+    airplane ON regardless — safety overrides sovereignty.</p>
+    <p><b>Boot completion mode:</b> with "Restore radios after boot" ON the module ends every
+    boot in your desired live state (you will see airplane flip off ~1 min into boot). With it
+    OFF (hard mode) the phone stays airplane-on after boot until you turn radios on yourself —
+    that change is remembered too.</p>
 
     <h3>Tips &amp; limitations</h3>
     <ul>

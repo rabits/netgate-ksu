@@ -43,8 +43,11 @@ if [ "$NETWORK_ON" = "1" ]; then
   # The daemon owns the unlock: it is the only context with a clean exec
   # path (service-context fds poison cmd/settings) and it knows `desired`.
   if ! ctl unlock | grep -q '"ok":true'; then
-    ng_err "daemon unlock did not converge"
-    exit 1
+    ng_log "unlock not converged inline — reconciler continues from desired.json"
+    daemon_running || {
+      ng_err "daemon vanished during unlock — respawning"
+      sh "$MODDIR/scripts/apply_netgate.sh" || true
+    }
   fi
 else
   ng_log "desired state is airplane ON — leaving radios off"

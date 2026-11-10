@@ -104,7 +104,7 @@ async function loadStatus() {
                 ['settings_secure',m.settings_secure],['settings_system',m.settings_system]];
   document.getElementById('bindDots').innerHTML = dots.map(([k,v]) =>
     `<span class="dot ${v?'ok':'off'}" title="Shadow of ${k}: ${v?'active — framework writes are contained':'MISSING — daemon will remount'}"></span>${k.replace('settings_','')}`).join('  ');
-  document.getElementById('syncInfo').textContent = m.all ? 'auto-sync armed (15 s interval)' : 'binds incomplete — auto-remount in progress';
+
 }
 function fmtUp(ms){const s=ms/1000;if(s<90)return Math.round(s)+'s';const m=s/60;if(m<120)return Math.round(m)+'m';return Math.round(m/60)+'h';}
 
@@ -119,11 +119,6 @@ document.getElementById('btnMonitor').onclick = () => {
 document.getElementById('btnApOn').onclick = async () => { await ctl('radio','{"what":"airplane","on":true}'); toast('airplane mode on (desired updated)'); loadStatus(); };
 document.getElementById('btnWifiToggle').onclick = async () => { const on=!(stStatus?.radio?.wifi_on); await ctl('radio',`{"what":"wifi","on":${on}}`); toast('wifi '+(on?'on':'off')+' — remembered across reboots'); loadStatus(); };
 document.getElementById('btnDataToggle').onclick = async () => { const on=!(stStatus?.radio?.mobile_on); await ctl('radio',`{"what":"mobile","on":${on}}`); toast('lte '+(on?'on':'off')+' — remembered across reboots'); loadStatus(); };
-document.getElementById('btnSync').onclick = async () => {
-  const r = await ctl('sync');
-  toast(r.error ? 'sync failed: '+r.error : (r.propagated? `synced: ${r.propagated} file(s) propagated` : 'sync: nothing changed since last pass'));
-  loadStatus();
-};
 
 /* ---------- monitor ---------- */
 document.getElementById('segLive').onclick = () => setMonView('live');

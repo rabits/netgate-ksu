@@ -1,0 +1,4 @@
+# Applied by ksud at post-fs-data (before SettingsProvider /
+# wifi start): framework-native early carrier for the airplane-first boot
+# guarantee. Runtime changes are re-pinned by the module before any reboot.
+persist.radio.airplane_mode_on=true
