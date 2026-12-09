@@ -1,11 +1,15 @@
 # NetGate (netgate-ksu) — default-deny personal firewall for Honor Magic V5
 
-KernelSU/APatch module for MagicOS 9.0.1.160 (MBH-N49, SM8750). Boots into
+KernelSU/APatch module for MagicOS 10.0.0.165 (MBH-N49, SM8750). Boots into
 airplane mode, keeps runtime `/data` writes off the real settings/prop files,
 and enforces a per-app + per-destination firewall with **eBPF as the
 authoritative layer** plus an iptables (`DD` chain) fail-closed net. Loaded by
 BakaSU after GhostLock late-load (`autostart.sh`), or manually via Module
 Action → Start.
+
+![Screenshot WebUI Apps](docs/screenshot_01.jpg)
+![Screenshot WebUI Status](docs/screenshot_02.jpg)
+![Screenshot WebUI Monitor](docs/screenshot_03.jpg)
 
 ## Data-flow guarantee
 
