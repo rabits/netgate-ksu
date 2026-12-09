@@ -431,10 +431,59 @@ def installed_checks(r, ph):
             seen[:1])
     mounts = st.get("mounts") or {}
     r.check(mounts.get("all"), "settings + persistent-property bind-pins active", mounts)
+    r.check(mounts.get("property_mode") == "dir",
+            "/data/property covered as a directory (session props reach the disk)", mounts)
+    alias = "/dev/netgate/real_property"
+    opt = su(f"awk '$5 == \"{alias}\" {{print $7}}' /proc/1/mountinfo").strip()
+    r.check(opt == "-", "real-directory alias is private (the cover cannot leak into it)", opt)
     # the runtime value follows the framework (0 once unlocked); what counts
-    # is the real file under the pin, re-pinned to true for the next boot
-    r.check("re-pin: persist.radio.airplane_mode_on -> true" in su(f"cat {mod}/netgate.log"),
-            "airplane-first boot property re-pinned for the next boot")
+    # is the real file behind the cover, pinned to true for the next boot
+    chk = su(f"{mod}/bin/netgated proppin --check {alias}/persistent_properties")
+    r.check(chk.strip().endswith(": pinned"), "real persistent_properties pinned", chk.strip())
+    # The next cold boot reads the REAL files under the binds; the mount
+    # script pins them through a held fd and verifies with abx2xml. The
+    # pins of THIS boot are the ones the next boot will see.
+    pins = dict((ln.split() + ["", ""])[:2] for ln in su(f"cat {mod}/state/boot_pin").splitlines() if ln.strip())
+    r.check(pins.get("settings_global") == "ok" and pins.get("persistent_properties") == "ok",
+            "real settings_global + persistent_properties pinned for a cold boot", pins)
+    r.check(mounts.get("boot_pin") is True, "status reports the boot pin", mounts)
+    persist_checks(r, ph, mod)
+
+
+def persist_checks(r, ph, mod):
+    """Session changes reach the disk behind the pins (survive any reboot)."""
+    users = "/data/system/users/0"
+    # The next boot promotes settings_global.xml.bak if it exists: it must
+    # carry the pins, decoded by the platform's own parser.
+    if su(f"[ -f {users}/settings_global.xml.bak ] && echo y").strip() == "y":
+        bak = su(f"abx2xml {users}/settings_global.xml.bak - | "
+                 "grep -o -E 'name=\"(airplane_mode_on|wifi_on|mobile_data)\" value=\"[^\"]*\"'")
+        r.check('airplane_mode_on" value="1"' in bak and 'wifi_on" value="0"' in bak
+                and 'mobile_data" value="1"' not in bak,
+                "settings_global.xml.bak decodes as airplane on / WiFi off / data off", bak.split())
+        chk = su(f"{mod}/bin/netgated sanitize --check {users}/settings_global.xml.bak")
+        r.check(chk.strip().endswith(": pinned"), "netgated agrees with abx2xml", chk.strip())
+    # a harmless custom setting and property travel to disk and back out
+    tag = str(int(time.time()))
+    su(f"settings put system ng_persist_probe {tag} </dev/null >/dev/null 2>&1")
+    su(f"setprop persist.netgate.probe {tag}")
+    time.sleep(4)
+    got = su(f"abx2xml {users}/settings_system.xml.bak - 2>/dev/null | grep -c 'ng_persist_probe\" value=\"{tag}'")
+    r.check(got.strip() == "1", "session setting written to settings_system.xml.bak", got.strip())
+    got = su(f"grep -a -c 'persist.netgate.probe..{tag}' /dev/netgate/real_property/persistent_properties")
+    r.check(got.strip() == "1", "session property written to the real persistent_properties", got.strip())
+    chk = su(f"{mod}/bin/netgated proppin --check /dev/netgate/real_property/persistent_properties")
+    r.check(chk.strip().endswith(": pinned"), "the airplane property stays pinned", chk.strip())
+    su("settings delete system ng_persist_probe </dev/null >/dev/null 2>&1")
+    su("resetprop -p -d persist.netgate.probe >/dev/null 2>&1")
+    time.sleep(4)
+    got = su(f"abx2xml {users}/settings_system.xml.bak - 2>/dev/null | grep -c ng_persist_probe")
+    r.check(got.strip() == "0", "deleted setting gone from disk too", got.strip())
+    got = su("grep -a -c persist.netgate.probe /dev/netgate/real_property/persistent_properties")
+    r.check(got.strip() == "0", "deleted property gone from disk too", got.strip())
+    per = ph.ctl("status").get("persist") or {}
+    bad = {k: v for k, v in per.items() if v.get("err") or v.get("pending")}
+    r.check(per and not bad, "persist: nothing pending, no errors", bad or per)
 
 
 def crash_restart(r, ph):

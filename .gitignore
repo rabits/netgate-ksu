@@ -3,3 +3,4 @@
 /tests/ui/out
 /tests/unit/out
 __pycache__
+/netgate-ksu*.zip

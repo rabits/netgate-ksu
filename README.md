@@ -105,25 +105,61 @@ edit never leaves an instant in which allowed apps lose their rows.
 
 ## Airplane persistence
 
-`scripts/mount_netgate.sh` bind-mounts tmpfs over
-`/data/property/persistent_properties` and the settings XMLs *before* the
-framework starts writing, so the real `/data` keeps saying "airplane on" no
-matter what happens during the session. A runtime crash/reboot therefore
-lands back in airplane mode.
+Root arrives only after the UI is up, so until the module runs nothing guards
+the radios except what the REAL files on `/data` say. A cold boot must read:
 
-The on-disk guarantee works without any background propagation:
-`mount_netgate.sh` sanitizes ONCE PER BOOT, before the binds go up —
-`settings put airplane_mode_on=1 / wifi_on=0 / mobile_data=0 /
-airplane_mode_toggleable_radios=location` (provider-native serialization;
-the toggleable list is what made Honor relight WiFi *under* airplane mode
-at boot) plus `resetprop -p persist.radio.airplane_mode_on=true`. From that
-moment the REAL files keep the secured snapshot for the whole session:
-framework writes land on the tmpfs shadow, and there is deliberately **no
-15 s propagation loop** (removed as unreliable — see
-firewalls/NETGATE_KSU_FINDINGS.md). When the module is disabled or
-unmounted, the hand-off flush writes the session copy to the real files
-exactly once, stripping the radio trio via the structural ABX sanitizer
-(`netgated sanitize`) so the next boot stays guarded.
+| file | values |
+|---|---|
+| `/data/system/users/0/settings_global.xml` | `airplane_mode_on=1`, `wifi_on=0`, `mobile_data=0` (and `mobile_data<subId>`), no `wifi`/`cell` in `airplane_mode_toggleable_radios` (Honor relights WiFi *under* airplane mode from that list) |
+| `/data/property/persistent_properties` | `persist.radio.airplane_mode_on=true` |
+
+Every other setting changed during a session must survive any reboot, a
+kernel panic included. `scripts/mount_netgate.sh` sets up two kinds of
+shadow, and `netgated` (`src/persist.c`) carries each session write to disk
+behind them as it happens:
+
+| target | shadow | how session writes reach the disk |
+|---|---|---|
+| `settings_{global,secure,system}.xml` | tmpfs copy bind-mounted over the file | The provider's tmp + rename fails with `EBUSY` on a mount point and its flush stays in `<name>.new`. On every flush (inotify) netgated validates the complete ABX document and writes `<name>.bak` atomically (tmp, fsync, rename, directory fsync), with the radio keys pinned for global. `AtomicFile.openRead()` renames `.bak` over the base before reading at the next boot and deletes the stale `.new` (checked in this ROM's framework.jar), so whatever reboot comes next starts from the latest session with the radios off. The tmpfs copy gets the unpinned content, so a framework restart without a reboot sees the session as it was. |
+| `/data/property` (directory) | pre-filled tmpfs bound over the directory | init persists `persist.*` there normally (tmp + rename works inside the tmpfs). netgated copies each write, with `persist.radio.airplane_mode_on=true`, atomically into the real directory through a **private** alias bind at `/dev/netgate/real_property`. The alias is made private before the cover goes up, or the cover would propagate into it. |
+| `settings_global.xml.fallback` | — | The provider's daily copy of the (shadowed) base, read only if the base fails to parse: re-pinned whenever it is rewritten. |
+
+A flush caught mid-write (no `END_DOCUMENT`, unbalanced tags) is never
+propagated: the previous good `.bak` stays until the write completes. A rescan
+every 30 s backs up inotify, the daemon writes everything pending when it
+stops, and `netgated persist-sync` does the same once from the shell. The
+`persist` object in `ctl status` (and "session saved" in the WebUI) shows the
+last write and any error per target.
+
+The pins of the base files are written **into the real files directly**:
+
+1. settings_global: open the real file on fd 3, `cp -a` it to tmpfs (label
+   copied from the real file), bind the copy over the path; if the provider
+   renamed a fresh flush over the path between the open and the bind, fd 3 now
+   has no links (`stat -L -c %h`): unbind and retry. Then `netgated sanitize
+   /proc/$$/fd/3` rewrites the radio values in place (Android Binary XML token
+   walker with the intern table; every other byte is copied), verified with the
+   platform's own `abx2xml` and `netgated sanitize --check`;
+2. persistent_properties: `netgated proppin` through the alias (protobuf
+   record set or appended, every other record copied byte for byte; written
+   with tmp + rename beside it), verified with `proppin --check`. If the
+   private alias cannot be made (no `--make-private` in toybox, none in
+   busybox), the script falls back to a file bind on `persistent_properties`:
+   the cold boot stays guarded but session property changes are not saved.
+
+The verdict is stored in `state/boot_pin`, logged as `boot pin: ...`, shown by
+`status.sh` and as `mounts.boot_pin` / "next boot offline" in the WebUI.
+
+The first pass of each boot also cuts the live radios through the provider
+(`settings put` / `svc`, always with `/dev/null` stdio: `settings` is `cmd`,
+which hands its fds to system_server, and a log-file fd fails the binder
+transaction). Older versions relied on that `settings put` reaching the disk
+before the bind. The provider flushes lazily (~200 ms after the first change),
+the bind won that race, and on 2026-12-08 the next boot came up with WiFi on.
+
+Stopping, disabling or uninstalling the module runs the hand-off: one last
+`persist-sync`, the binds go, and each `.bak` is renamed over its base (what
+AtomicFile would do at the next boot); the pins are checked once more.
 
 **Radio lifecycle (restore-once model):** at boot the daemon applies the saved session state
 exactly once — bounded retries for up to 120 s, because ConnectivityService re-asserts airplane
@@ -248,8 +284,11 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 
 ## Boot flow (late-load root)
 
-1. Device always boots in airplane mode: real `/data` settings are bind-pinned,
-   so runtime radio changes never persist across reboot.
+1. Device always boots in airplane mode: the real `/data` settings carry
+   airplane on / WiFi off / data off (written and verified under the binds,
+   and pinned again in every session write netgated carries to disk), so
+   runtime radio changes never persist across reboot while every other
+   setting does.
 2. GhostLock + BakaSU late-load starts automatically after the UI comes up;
    the module autostart runs `service.sh`: waits for `sys.boot_completed` +
    settle, mounts bind-pins (validated against `/proc/mounts`, not just the
@@ -258,10 +297,12 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 3. The unlock step runs inside the daemon (`ctl unlock`): it re-issues
    airplane-off + wifi/mobile-enable via radio_set every 6 s for up to 40 s
    because ConnectivityService re-asserts its boot state for a few seconds;
-   the `boot-locked` marker freezes desired-tracking until unlock converges.
-4. A bind-pin watchdog (20 s cycle) remounts if boot churn steals the pins
-   (evidence appended to /data/adb/netgate_ksu/theft.log); desired is then
-   enforced by the service pipeline, not by the remount itself.
+   desired-tracking only adopts changes after the restore has converged.
+4. A bind-pin watchdog (20 s cycle) re-runs `mount_netgate.sh` in merge mode
+   if boot churn steals a bind (evidence appended to
+   /data/adb/netgate_ksu/theft.log): only the missing targets are bound and
+   their real files re-pinned; the live radios are left alone. A missing
+   `/data/property` alias counts as a lost bind.
 5. Recommended after late-load: `ksud soft-reboot` — makes the patched netd
    (`system/bin/netd` magic-mount) the *running* binary and removes the
    window where a boot-time netd flush could reorder our chains. The watchdog

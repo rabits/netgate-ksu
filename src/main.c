@@ -4,7 +4,10 @@
  *   netgated serve [--bpf o] [--bpf2 o] [--policy j] [--desired j] [--no-radio]
  *   netgated ctl <method> [json]      (unix socket request/reply)
  *   netgated detach                   (full teardown for uninstall)
- *   netgated mapdump | dnsprobe <name> [server] | version | sanitize <f>
+ *   netgated mapdump | dnsprobe <name> [server] | version
+ *   netgated sanitize [--check] <settings_global.xml>  (pin radios for a cold boot)
+ *   netgated proppin [--check] <persistent_properties>  (pin the airplane prop)
+ *   netgated persist-sync  (write pending session settings behind the pins)
  */
 #include "ng.h"
 #include <linux/bpf.h>
@@ -134,6 +137,9 @@ static int cmd_serve(void)
 	api_start_http(NG_HTTP_PORT);
 	add_fd(ep, api_listen_fd());
 	add_fd(ep, api_http_fd());
+	/* carry settings/property writes to disk behind the boot pins */
+	if (persist_init() >= 0)
+		add_fd(ep, persist_fd());
 
 	long long last_watchdog = 0, last_sweep = 0, last_save = 0,
 	          last_flush = 0, last_poll = 0, last_rescan = now_ms(),
@@ -165,6 +171,8 @@ static int cmd_serve(void)
 				dns_gate_handle_udp(fd, fd == dns_gate_fd4() ? 4 : 6);
 			} else if (fd == dns_gate_tcp_fd() || fd == dns_gate_tcp6_fd()) {
 				dns_gate_handle_tcp(fd);
+			} else if (fd == persist_fd()) {
+				persist_on_event();
 			} else {
 				int idx = dns_upstream_idx(fd);
 				if (idx >= 0)
@@ -177,6 +185,7 @@ static int cmd_serve(void)
 		dns_tick();
 
 		long long now = now_ms();
+		persist_tick(now);
 		if (!g_d.no_radio && now - last_poll >= 2000) {
 			last_poll = now;
 			radio_poll();
@@ -235,6 +244,7 @@ static int cmd_serve(void)
 		}
 	}
 	ng_log("serve: shutting down");
+	persist_flush();
 	hist_save(NG_HISTORY);
 	pol_save(g_d.policy_path);
 	mon_flush_file(NG_MONITOR_LOG);
@@ -380,8 +390,67 @@ int main(int argc, char **argv)
 		printf("netgated 2.0.0\n");
 		return 0;
 	}
-	if (argc >= 3 && !strcmp(argv[1], "sanitize"))
-		return ng_abx_secure_file(argv[2]) < 0 ? 1 : 0;
+	if (argc >= 3 && !strcmp(argv[1], "sanitize")) {
+		/* sanitize [--check] <settings_global.xml>: pin (or verify) the
+		 * radio keys a cold boot reads. Exit 0 = pinned. */
+		int chk = !strcmp(argv[2], "--check");
+		const char *f = chk ? (argc >= 4 ? argv[3] : NULL) : argv[2];
+		if (!f) {
+			fprintf(stderr, "usage: netgated sanitize [--check] <file>\n");
+			return 2;
+		}
+		int r = ng_abx_secure_file(f, chk);
+		if (r < 0) {
+			fprintf(stderr, "sanitize: %s: %s\n", f,
+			        r == -1 ? "I/O error" :
+			        r == -2 ? "not a parsable ABX settings file" :
+			                  "airplane_mode_on is missing");
+			return 2;
+		}
+		if (chk)
+			printf("%s: %s\n", f, r ? "NOT pinned" : "pinned");
+		else
+			printf("%s: pinned (%d value%s rewritten)\n", f, r, r == 1 ? "" : "s");
+		return chk && r ? 1 : 0;
+	}
+	if (argc >= 3 && !strcmp(argv[1], "proppin")) {
+		/* proppin [--check] <persistent_properties>: pin (atomically) or
+		 * verify persist.radio.airplane_mode_on=true. Exit 0 = pinned. */
+		int chk = !strcmp(argv[2], "--check");
+		const char *f = chk ? (argc >= 4 ? argv[3] : NULL) : argv[2];
+		if (!f) {
+			fprintf(stderr, "usage: netgated proppin [--check] <file>\n");
+			return 2;
+		}
+		int r = ng_prop_pin_file(f, chk);
+		if (r < 0) {
+			fprintf(stderr, "proppin: %s: %s\n", f,
+			        r == -1 ? "I/O error" : "not a persistent_properties file");
+			return 2;
+		}
+		if (chk)
+			printf("%s: %s\n", f, r ? "NOT pinned" : "pinned");
+		else
+			printf("%s: pinned (%s)\n", f, r ? "rewritten" : "already");
+		return chk && r ? 1 : 0;
+	}
+	if (argc >= 2 && !strcmp(argv[1], "persist-sync")) {
+		/* one-shot: write pending session settings/properties behind
+		 * the boot pins (the daemon does this continuously) */
+		persist_flush();
+		for (int i = 0; i < 10 && persist_pending(); i++) {
+			usleep(300 * 1000);
+			persist_flush();
+		}
+		sbuf o;
+		sb_init(&o);
+		sb_puts(&o, "{");
+		persist_json(&o);
+		sb_puts(&o, "}");
+		printf("%s\n", o.b ? o.b : "{}");
+		sb_free(&o);
+		return persist_pending() ? 1 : 0;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "detach")) {
 		fw_remove();
 		int n = bp_detach_named("/sys/fs/cgroup", 0);

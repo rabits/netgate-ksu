@@ -9,6 +9,7 @@
 #include "fake_bp.h"
 
 #include <stdio.h>
+#include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -17,6 +18,7 @@
 #include <time.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 extern int ng_quiet;
 
@@ -331,6 +333,388 @@ static void write_str(const char *path, const char *s)
 	FILE *f = fopen(path, "w");
 	fputs(s, f);
 	fclose(f);
+}
+
+/* ---------------- ABX (Android Binary XML) fixtures ----------------
+ * Same encoding as BinaryXmlSerializer on the phone: token byte
+ * event | type << 4, big-endian u16 lengths, interned names (0xffff
+ * introduces a new one). Real bytes from MagicOS 10.0.0.165:
+ * 2f|00 04|00 10|"airplane_mode_on". */
+typedef struct { unsigned char b[16384]; size_t n; const char *pool[64]; int np; } abxw;
+static void aw8(abxw *w, int v) { w->b[w->n++] = (unsigned char)v; }
+static void aw16(abxw *w, unsigned v) { aw8(w, v >> 8 & 255); aw8(w, v & 255); }
+static void awutf(abxw *w, const char *s)
+{
+	size_t l = strlen(s);
+	aw16(w, (unsigned)l);
+	memcpy(w->b + w->n, s, l);
+	w->n += l;
+}
+static void awint(abxw *w, const char *s)
+{
+	for (int i = 0; i < w->np; i++)
+		if (!strcmp(w->pool[i], s)) { aw16(w, (unsigned)i); return; }
+	aw16(w, 0xffff);
+	awutf(w, s);
+	w->pool[w->np++] = s;
+}
+static void abx_begin(abxw *w)
+{
+	w->n = 0; w->np = 0;
+	memcpy(w->b, "ABX\0", 4); w->n = 4;
+	aw8(w, 0x10);                                   /* START_DOCUMENT */
+	aw8(w, 0x32); awint(w, "settings");             /* START_TAG */
+	aw8(w, 0x2f); awint(w, "version"); awutf(w, "235");
+}
+static void abx_end(abxw *w)
+{
+	aw8(w, 0x33); awint(w, "settings");             /* END_TAG */
+	aw8(w, 0x11);                                   /* END_DOCUMENT */
+}
+/* <setting id name value package/>; order "vn" puts value before name */
+static void abx_setting(abxw *w, int id, const char *name, const char *value, const char *order)
+{
+	char ids[16];
+	snprintf(ids, sizeof ids, "%d", id);
+	aw8(w, 0x32); awint(w, "setting");
+	aw8(w, 0x2f); awint(w, "id"); awutf(w, ids);
+	for (const char *o = order; *o; o++) {
+		if (*o == 'n') { aw8(w, 0x2f); awint(w, "name"); awutf(w, name); }
+		if (*o == 'v') { aw8(w, 0x2f); awint(w, "value"); awutf(w, value); }
+	}
+	aw8(w, 0x2f); awint(w, "package"); awutf(w, "android");
+	aw8(w, 0xcf); awint(w, "preserve_in_restore");  /* BOOLEAN_TRUE attr */
+	aw8(w, 0x6f); awint(w, "flags"); aw16(w, 0); aw16(w, 7); /* INT attr */
+	aw8(w, 0x33); awint(w, "setting");
+}
+static void abx_save(const char *path, abxw *w)
+{
+	FILE *f = fopen(path, "wb");
+	fwrite(w->b, 1, w->n, f);
+	fclose(f);
+}
+/* independent reader: value of <setting name=key>, "" if absent */
+static const char *abx_get(const char *path, const char *key)
+{
+	static char res[128];
+	unsigned char buf[16384];
+	const char *pool[256]; size_t pl[256]; int np = 0;
+	FILE *f = fopen(path, "rb");
+	size_t n = fread(buf, 1, sizeof buf, f), o = 4;
+	fclose(f);
+	char nm[128] = "", val[128] = "";
+	int have = 0;
+	res[0] = 0;
+	while (o < n) {
+		int t = buf[o++], ev = t & 15, ty = t >> 4;
+		if (ev == 2 || ev == 3 || ev == 15) {         /* interned name */
+			unsigned i = buf[o] << 8 | buf[o + 1]; o += 2;
+			const char *s; size_t l;
+			if (i == 0xffff) {
+				l = buf[o] << 8 | buf[o + 1]; o += 2;
+				s = (const char *)buf + o; o += l;
+				pool[np] = s; pl[np++] = l;
+			} else { s = pool[i]; l = pl[i]; }
+			if (ev == 2) { have = 1; nm[0] = val[0] = 0; continue; }
+			if (ev == 3) {
+				if (have && !strcmp(nm, key)) snprintf(res, sizeof res, "%s", val);
+				have = 0;
+				continue;
+			}
+			char an[64]; snprintf(an, sizeof an, "%.*s", (int)l, s);
+			if (ty == 2) {
+				size_t vl = buf[o] << 8 | buf[o + 1]; o += 2;
+				if (!strcmp(an, "name")) snprintf(nm, sizeof nm, "%.*s", (int)vl, buf + o);
+				if (!strcmp(an, "value")) snprintf(val, sizeof val, "%.*s", (int)vl, buf + o);
+				o += vl;
+			} else if (ty == 6) o += 4;
+		}
+	}
+	return res;
+}
+
+static void test_abx_pin(void)
+{
+	printf("[abx radio pin]\n");
+	char p[600];
+	snprintf(p, sizeof p, "%s/settings_global.abx", OUTDIR);
+	abxw w;
+	/* the airplane key comes first, so the "name"/"value" strings are
+	 * introduced inside an attribute that gets rewritten */
+	abx_begin(&w);
+	abx_setting(&w, 1, "airplane_mode_on", "0", "nv");
+	abx_setting(&w, 2, "device_name", "HONOR Magic V5", "nv");
+	abx_setting(&w, 3, "wifi_on", "2", "vn");
+	abx_setting(&w, 4, "mobile_data", "1", "nv");
+	abx_setting(&w, 5, "mobile_data3", "1", "nv");
+	abx_setting(&w, 6, "mobile_data_always_on", "1", "nv");
+	abx_setting(&w, 7, "airplane_mode_toggleable_radios", "bluetooth, wifi,cell,nfc", "nv");
+	abx_setting(&w, 8, "bluetooth_on", "1", "nv");
+	abx_end(&w);
+	abx_save(p, &w);
+	CHECK(ng_abx_secure_file(p, 1) == 5, "check counts 5 unpinned values");
+	CHECK(!strcmp(abx_get(p, "airplane_mode_on"), "0"), "check mode does not write");
+	CHECK(ng_abx_secure_file(p, 0) == 5, "pin rewrites 5 values");
+	CHECK(!strcmp(abx_get(p, "airplane_mode_on"), "1"), "airplane on: %s", abx_get(p, "airplane_mode_on"));
+	CHECK(!strcmp(abx_get(p, "wifi_on"), "0"), "wifi off (value before name)");
+	CHECK(!strcmp(abx_get(p, "mobile_data"), "0") && !strcmp(abx_get(p, "mobile_data3"), "0"),
+	      "mobile data off incl. per-subscription key");
+	CHECK(!strcmp(abx_get(p, "mobile_data_always_on"), "1"), "lookalike key untouched");
+	CHECK(!strcmp(abx_get(p, "airplane_mode_toggleable_radios"), "bluetooth,nfc"),
+	      "toggleable keeps non-data radios: %s", abx_get(p, "airplane_mode_toggleable_radios"));
+	CHECK(!strcmp(abx_get(p, "device_name"), "HONOR Magic V5") &&
+	      !strcmp(abx_get(p, "bluetooth_on"), "1"), "unrelated settings intact");
+	CHECK(ng_abx_secure_file(p, 1) == 0, "verifies as pinned");
+	CHECK(ng_abx_secure_file(p, 0) == 0, "idempotent");
+
+	abx_begin(&w);
+	abx_setting(&w, 1, "airplane_mode_toggleable_radios", "wifi,cell", "nv");
+	abx_setting(&w, 2, "airplane_mode_on", "1", "nv");
+	abx_end(&w);
+	abx_save(p, &w);
+	CHECK(ng_abx_secure_file(p, 0) == 1 &&
+	      !strcmp(abx_get(p, "airplane_mode_toggleable_radios"), "location"),
+	      "only data radios -> placeholder");
+
+	abx_begin(&w);
+	abx_setting(&w, 1, "wifi_on", "1", "nv");
+	abx_end(&w);
+	abx_save(p, &w);
+	CHECK(ng_abx_secure_file(p, 0) == -3 && !strcmp(abx_get(p, "wifi_on"), "1"),
+	      "no airplane key: refuse, file untouched");
+
+	abx_begin(&w);
+	abx_setting(&w, 1, "airplane_mode_on", "0", "nv");
+	w.n -= 9; /* truncated mid-element */
+	abx_save(p, &w);
+	CHECK(ng_abx_secure_file(p, 0) == -2, "truncated file refused");
+	FILE *f = fopen(p, "w");
+	fputs("<?xml version='1.0'?><settings/>", f);
+	fclose(f);
+	CHECK(ng_abx_secure_file(p, 1) == -2, "text XML refused");
+	snprintf(p, sizeof p, "%s/no_such_file.abx", OUTDIR);
+	CHECK(ng_abx_secure_file(p, 0) == -1, "missing file -> I/O error");
+}
+
+/* ---------------- persistent_properties fixtures (init's protobuf) ---------------- */
+static size_t pb_rec(unsigned char *b, const char *k, const char *v)
+{
+	size_t kl = strlen(k), vl = strlen(v), rl = 2 + kl + 2 + vl, o = 0;
+	b[o++] = 0x0a; b[o++] = (unsigned char)rl;
+	b[o++] = 0x0a; b[o++] = (unsigned char)kl; memcpy(b + o, k, kl); o += kl;
+	b[o++] = 0x12; b[o++] = (unsigned char)vl; memcpy(b + o, v, vl); o += vl;
+	return o;
+}
+/* value of a record, "" if absent, "<dup>" if present twice */
+static const char *pb_get(const unsigned char *b, size_t n, const char *k)
+{
+	static char res[64];
+	int hits = 0;
+	res[0] = 0;
+	for (size_t o = 0; o + 2 <= n;) {
+		size_t rl = b[o + 1], q = o + 2, e = o + 2 + rl;
+		const unsigned char *nm = NULL, *vv = NULL; size_t nl = 0, vl = 0;
+		while (q < e) {
+			int f = b[q] >> 3; size_t l = b[q + 1];
+			if (f == 1) { nm = b + q + 2; nl = l; } else { vv = b + q + 2; vl = l; }
+			q += 2 + l;
+		}
+		if (nm && nl == strlen(k) && !memcmp(nm, k, nl)) {
+			hits++;
+			snprintf(res, sizeof res, "%.*s", (int)vl, vv ? (const char *)vv : "");
+		}
+		o = e;
+	}
+	if (hits > 1)
+		snprintf(res, sizeof res, "<dup>");
+	return res;
+}
+static size_t slurp(const char *path, unsigned char *b, size_t cap)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) return 0;
+	size_t n = fread(b, 1, cap, f);
+	fclose(f);
+	return n;
+}
+static void spit(const char *path, const void *b, size_t n)
+{
+	FILE *f = fopen(path, "wb");
+	fwrite(b, 1, n, f);
+	fclose(f);
+}
+
+static void test_prop_pin(void)
+{
+	printf("[persistent_properties pin]\n");
+	unsigned char in[512], *out = NULL;
+	size_t n = 0, on = 0;
+	n += pb_rec(in + n, "persist.sys.timezone", "Europe/Prague");
+	n += pb_rec(in + n, "persist.radio.airplane_mode_on", "false");
+	n += pb_rec(in + n, "persist.sys.usb.config", "adb");
+	CHECK(ng_prop_pin_buf(in, n, &out, &on) == 1 && out, "false -> rewritten");
+	CHECK(out && !strcmp(pb_get(out, on, "persist.radio.airplane_mode_on"), "true"), "now true");
+	CHECK(out && !strcmp(pb_get(out, on, "persist.sys.timezone"), "Europe/Prague") &&
+	      !strcmp(pb_get(out, on, "persist.sys.usb.config"), "adb"), "other records kept");
+	CHECK(out && ng_prop_pin_buf(out, on, NULL, NULL) == 0, "pinned result verifies");
+	free(out);
+	n = pb_rec(in, "persist.sys.timezone", "Europe/Prague");
+	CHECK(ng_prop_pin_buf(in, n, &out, &on) == 1 && out &&
+	      !strcmp(pb_get(out, on, "persist.radio.airplane_mode_on"), "true"), "missing -> appended");
+	free(out);
+	n = pb_rec(in, "persist.radio.airplane_mode_on", "true");
+	n += pb_rec(in + n, "persist.radio.airplane_mode_on", "0");
+	CHECK(ng_prop_pin_buf(in, n, &out, &on) == 1 && out &&
+	      !strcmp(pb_get(out, on, "persist.radio.airplane_mode_on"), "true"), "duplicates collapse");
+	free(out);
+	in[0] = 0x0a; in[1] = 60; /* record longer than the file */
+	CHECK(ng_prop_pin_buf(in, 10, &out, &on) == -2, "truncated refused");
+	CHECK(ng_prop_pin_buf(in, 0, &out, &on) == 1 && out, "empty file gets the record");
+	free(out);
+}
+
+static void test_abx_strict(void)
+{
+	printf("[abx documents must be complete]\n");
+	abxw w;
+	abx_begin(&w);
+	abx_setting(&w, 1, "airplane_mode_on", "1", "nv");
+	abx_end(&w);
+	unsigned char *out = NULL;
+	size_t on = 0;
+	CHECK(ng_abx_pin_buf(w.b, w.n, 0, &out, &on) == 0 && !out, "valid document");
+	CHECK(ng_abx_pin_buf(w.b, w.n - 1, 0, &out, &on) == -2, "no END_DOCUMENT -> incomplete");
+	size_t cut = w.n - 1 - 3; /* drop </settings> + END_DOCUMENT */
+	CHECK(ng_abx_pin_buf(w.b, cut, 0, &out, &on) == -2, "unbalanced tags -> incomplete");
+	w.b[w.n++] = 0x10;
+	CHECK(ng_abx_pin_buf(w.b, w.n, 0, &out, &on) == -2, "bytes after the document");
+	abx_begin(&w);
+	abx_setting(&w, 1, "screen_brightness", "80", "nv");
+	abx_end(&w);
+	CHECK(ng_abx_pin_buf(w.b, w.n, 0, &out, &on) == 0, "secure/system: no radio keys needed");
+	CHECK(ng_abx_pin_buf(w.b, w.n, NG_ABX_PIN, &out, &on) == -3, "global without airplane refused");
+}
+
+static void doc_global(abxw *w, const char *ap, const char *wifi, const char *devname)
+{
+	abx_begin(w);
+	abx_setting(w, 1, "airplane_mode_on", ap, "nv");
+	abx_setting(w, 2, "wifi_on", wifi, "nv");
+	abx_setting(w, 3, "device_name", devname, "nv");
+	abx_setting(w, 4, "airplane_mode_toggleable_radios", "bluetooth,wifi", "nv");
+	abx_end(w);
+}
+
+static void persist_settle(void)
+{
+	for (int i = 0; i < 20; i++) {
+		struct pollfd pf = { persist_fd(), POLLIN, 0 };
+		if (poll(&pf, 1, 20) > 0)
+			persist_on_event();
+	}
+	persist_tick(now_ms() + 1000);
+}
+
+static void test_persist(void)
+{
+	printf("[session settings reach the disk behind the pins]\n");
+	char users[600], pdir[600], preal[600], path[700], path2[700];
+	snprintf(users, sizeof users, "%s/p_users", OUTDIR);
+	snprintf(pdir, sizeof pdir, "%s/p_prop", OUTDIR);
+	snprintf(preal, sizeof preal, "%s/p_real", OUTDIR);
+	mkdir(users, 0700); mkdir(pdir, 0700); mkdir(preal, 0700);
+	persist_set_paths(users, pdir, preal, 1);
+
+	abxw w;
+	doc_global(&w, "1", "0", "AtBind");            /* shadow as bound */
+	snprintf(path, sizeof path, "%s/settings_global.xml", users);
+	spit(path, w.b, w.n);
+	doc_global(&w, "0", "1", "Session");          /* the provider's flush */
+	snprintf(path, sizeof path, "%s/settings_global.xml.new", users);
+	spit(path, w.b, w.n);
+	abx_begin(&w);
+	abx_setting(&w, 1, "screen_off_timeout", "60000", "nv");
+	abx_end(&w);
+	snprintf(path, sizeof path, "%s/settings_secure.xml", users);
+	spit(path, w.b, w.n);
+	snprintf(path, sizeof path, "%s/settings_secure.xml.new", users);
+	spit(path, w.b, w.n);
+	unsigned char pb[256];
+	size_t pn = pb_rec(pb, "persist.sys.timezone", "Asia/Tokyo");
+	pn += pb_rec(pb + pn, "persist.radio.airplane_mode_on", "false");
+	snprintf(path, sizeof path, "%s/persistent_properties", pdir);
+	spit(path, pb, pn);
+
+	CHECK(persist_init() >= 0, "inotify ready");
+	persist_tick(now_ms() + 1000);                 /* catch-up pass */
+	snprintf(path, sizeof path, "%s/settings_global.xml.bak", users);
+	CHECK(!strcmp(abx_get(path, "airplane_mode_on"), "1") &&
+	      !strcmp(abx_get(path, "wifi_on"), "0") &&
+	      !strcmp(abx_get(path, "airplane_mode_toggleable_radios"), "bluetooth"),
+	      "global .bak: radios pinned");
+	CHECK(!strcmp(abx_get(path, "device_name"), "Session"), "global .bak: session values");
+	snprintf(path2, sizeof path2, "%s/settings_global.xml", users);
+	CHECK(!strcmp(abx_get(path2, "airplane_mode_on"), "0") &&
+	      !strcmp(abx_get(path2, "device_name"), "Session"),
+	      "shadow follows the session unpinned (framework restart)");
+	snprintf(path, sizeof path, "%s/settings_secure.xml.bak", users);
+	CHECK(!strcmp(abx_get(path, "screen_off_timeout"), "60000"), "secure .bak as written");
+	unsigned char got[512];
+	snprintf(path, sizeof path, "%s/persistent_properties", preal);
+	size_t gn = slurp(path, got, sizeof got);
+	CHECK(!strcmp(pb_get(got, gn, "persist.radio.airplane_mode_on"), "true") &&
+	      !strcmp(pb_get(got, gn, "persist.sys.timezone"), "Asia/Tokyo"),
+	      "real persistent_properties: pinned + session props");
+
+	/* a later flush arrives through inotify */
+	doc_global(&w, "0", "1", "Later");
+	snprintf(path, sizeof path, "%s/settings_global.xml.new", users);
+	spit(path, w.b, w.n);
+	persist_settle();
+	snprintf(path2, sizeof path2, "%s/settings_global.xml.bak", users);
+	CHECK(!strcmp(abx_get(path2, "device_name"), "Later") &&
+	      !strcmp(abx_get(path2, "airplane_mode_on"), "1"), "event-driven update");
+
+	/* a flush caught mid-write never replaces a good .bak */
+	doc_global(&w, "0", "1", "Torn!");
+	spit(path, w.b, w.n - 5);
+	persist_settle();
+	CHECK(!strcmp(abx_get(path2, "device_name"), "Later"), "torn .new ignored");
+	spit(path, w.b, w.n);
+	persist_settle();
+	CHECK(!strcmp(abx_get(path2, "device_name"), "Torn!"), "completed write propagated");
+
+	/* init rewrote the tmpfs copy */
+	pn = pb_rec(pb, "persist.sys.timezone", "UTC");
+	pn += pb_rec(pb + pn, "persist.radio.airplane_mode_on", "false");
+	snprintf(path, sizeof path, "%s/persistent_properties", pdir);
+	spit(path, pb, pn);
+	persist_settle();
+	snprintf(path, sizeof path, "%s/persistent_properties", preal);
+	gn = slurp(path, got, sizeof got);
+	CHECK(!strcmp(pb_get(got, gn, "persist.sys.timezone"), "UTC") &&
+	      !strcmp(pb_get(got, gn, "persist.radio.airplane_mode_on"), "true"), "prop update");
+
+	/* the provider's daily fallback copy is re-pinned */
+	doc_global(&w, "0", "1", "Fallback");
+	snprintf(path, sizeof path, "%s/settings_global.xml.fallback", users);
+	spit(path, w.b, w.n);
+	persist_settle();
+	CHECK(!strcmp(abx_get(path, "airplane_mode_on"), "1") &&
+	      !strcmp(abx_get(path, "device_name"), "Fallback"), "fallback re-pinned");
+
+	int tmps = 0;
+	DIR *dd = opendir(users);
+	for (struct dirent *de; dd && (de = readdir(dd));)
+		tmps += strstr(de->d_name, ".ngtmp") != NULL;
+	if (dd)
+		closedir(dd);
+	CHECK(tmps == 0, "no temp files left (%d)", tmps);
+	sbuf o; sb_init(&o);
+	persist_json(&o);
+	CHECK(o.b && strstr(o.b, "\"global\":{\"ok_ms\":") && !strstr(o.b, "\"pending\":true"),
+	      "status json: %s", o.b ? o.b : "");
+	sb_free(&o);
 }
 
 int main(int argc, char **argv)
@@ -888,6 +1272,11 @@ int main(int argc, char **argv)
 	js = api("status", NULL, NULL);
 	CHECK(strstr(js, "\"xt_bpf\":false"), "status reports fallback");
 	free(js);
+
+	test_abx_pin();
+	test_abx_strict();
+	test_prop_pin();
+	test_persist();
 
 	dns_gate_stop();
 	printf("%d checks, %d failed\n", checks, fails);

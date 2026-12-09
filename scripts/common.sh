@@ -59,3 +59,28 @@ daemon_running() {
   pid=$(cat "$RUNDIR/netgated.pid" 2>/dev/null || true)
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
+
+# One mount/unmount at a time: the daemon's watchdog may start this script
+# while a manual run is mid-way. mkdir is atomic; a dead owner is evicted.
+# (No flock: mksh opens `exec n>` fds close-on-exec, so the tool never sees
+# them.) /dev is tmpfs, so a stale lock never outlives a boot.
+ng_lock() {
+  mkdir -p /dev/netgate && chmod 700 /dev/netgate
+  _i=0
+  while ! mkdir /dev/netgate/mount.lock 2>/dev/null; do
+    _o=$(cat /dev/netgate/mount.lock/pid 2>/dev/null || true)
+    if [ -n "$_o" ] && ! kill -0 "$_o" 2>/dev/null; then
+      rm -f /dev/netgate/mount.lock/pid
+      rmdir /dev/netgate/mount.lock 2>/dev/null || true
+      continue
+    fi
+    _i=$((_i + 1))
+    if [ "$_i" -ge 60 ]; then
+      ng_err "mount lock held by pid ${_o:-?} for 30 s — giving up"
+      exit 1
+    fi
+    sleep 0.5
+  done
+  echo $$ >/dev/netgate/mount.lock/pid
+  trap 'rm -f /dev/netgate/mount.lock/pid; rmdir /dev/netgate/mount.lock 2>/dev/null' EXIT
+}

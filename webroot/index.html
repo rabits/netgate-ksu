@@ -48,7 +48,7 @@
 
   <div class="card" id="shadowCard">
     <div class="row"><div><b>Settings shadow</b>
-      <div class="hint">Framework writes are absorbed on tmpfs so an unexpected reboot lands back in airplane mode. Legitimate changes are propagated to real <code>/data</code> automatically (airplane flag always re-pinned).</div></div></div>
+      <div class="hint">The real settings files say airplane ON with WiFi and mobile data OFF, so every reboot starts offline until the firewall is up; then your radios are restored. Framework writes land on tmpfs copies; NetGate writes each change to disk behind them (radios pinned), so every other setting you change survives any reboot, a crash included.</div></div></div>
     <div class="row" id="bindDots"></div>
 
   </div>

@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
-ZIP = OUT / "netgate-ksu.zip"
+ZIP = ROOT / f"netgate-ksu_{sys.argv[1]}.zip"
 
 EXEC = {
     "service.sh", "autostart.sh", "action.sh", "uninstall.sh", "customize.sh",

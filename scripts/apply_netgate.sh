@@ -16,20 +16,29 @@ chmod 700 "$RUNDIR"
 
 # 1) Radios off + relight suppressors (runtime writes; bind layer protects
 # /data). ONLY on first apply — a re-fire (ksud boot-completed event, repair)
-# must not clobber the unlocked radios. `cmd` is unusable from script
-# context (inherited binder fds poison it): settings/svc only.
+# must not clobber the unlocked radios. `settings` and `svc` are `cmd`
+# underneath: cmd hands its stdio fds to system_server, and the log file
+# this script writes to makes the binder transaction fail ("Failed
+# transaction"), so every call runs with /dev/null stdio.
+q() { "$@" </dev/null >/dev/null 2>&1 || true; }
 if ! ctl status | grep -q "\"ok\":true"; then
   ng_log "forcing airplane mode + radios off (pre-firewall)"
-  settings put global airplane_mode_on 1 2>/dev/null || true
-  svc wifi disable 2>/dev/null || true
-  svc data disable 2>/dev/null || true
-  settings put global captive_portal_mode 0 2>/dev/null || true
-  settings put global captive_portal_use_https 0 2>/dev/null || true
-  settings put global captive_portal_http_url "http://clients3.google.com/generate_204" 2>/dev/null || true
+  q settings put global airplane_mode_on 1
+  q svc wifi disable
+  q svc data disable
+  q settings put global captive_portal_mode 0
+  q settings put global captive_portal_use_https 0
+  q settings put global captive_portal_http_url "http://clients3.google.com/generate_204"
+  [ "$(settings get global airplane_mode_on </dev/null 2>/dev/null)" = 1 ] ||
+    ng_err "pre-firewall airplane cut did not take"
   RESETPROP=$(find_resetprop || true)
+  # Runtime only: -n writes the property area directly instead of asking
+  # init, which would persist persist.* to disk (and netgated carries the
+  # session's property file to disk). Re-applied on every boot; nothing in
+  # init's rc files triggers on them, so the effect is the same.
   if [ -n "${RESETPROP:-}" ]; then
-    "$RESETPROP" persist.sys.predns false 2>/dev/null || true
-    [ "${FORCE_IMS_DISABLE:-1}" = "1" ] && "$RESETPROP" persist.vendor.ims.disable 1 2>/dev/null || true
+    "$RESETPROP" -n persist.sys.predns false </dev/null >/dev/null 2>&1 || true
+    [ "${FORCE_IMS_DISABLE:-1}" = "1" ] && "$RESETPROP" -n persist.vendor.ims.disable 1 </dev/null >/dev/null 2>&1 || true
   fi
 else
   ng_log "firewall already serving — skipping radio force (re-apply)"

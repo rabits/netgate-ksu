@@ -14,53 +14,51 @@ MODDIR="${MODDIR:-$(cd "${0%/*}/.." && pwd)}"
 STATE_DIR="$MODDIR/state"
 TARGETS="$STATE_DIR/bind_targets"
 MARKER="$STATE_DIR/mounted"
+ng_lock
 
-# Hand-off flush: stop-shadowing (disable/unmount/stop) must never drop the
-# session's user settings. Copy each bound tmpfs file over its real inode
-# (bind down for milliseconds, inode+label preserved by cat>), then re-apply
-# the boot radio pins so the NEXT boot still starts airplane-first.
-HANDOFF=/data/adb/netgate_ksu
+NGD="$MODDIR/bin/netgated"
+PDIR=/data/property
+ALIAS=/dev/netgate/real_property
+
+# Hand-off: stopping the shadows must keep both the session and the boot
+# pins. netgated has been writing every flush to disk behind the binds
+# (settings_*.xml.bak with the radios pinned, the real persistent_properties
+# through the alias); one last pass, then the binds go and each .bak is
+# promoted exactly as AtomicFile would do on the next boot.
 if [ -f "$TARGETS" ]; then
-  mkdir -p "$HANDOFF"
-  while read -r tp; do
+  out=$("$NGD" persist-sync </dev/null 2>&1) || ng_err "handoff: persist-sync incomplete: $out"
+  tac "$TARGETS" 2>/dev/null | while read -r tp; do
     [ -n "$tp" ] || continue
-    mount | grep -qF " on $tp " || continue
-    # The provider persists lazily and its renames fail over our bind, so
-    # the newest session content may live in a .new/.tmp/<random> sidecar.
-    sv="$HANDOFF/handoff_$(basename "$tp")_$$"
-    d=$(dirname "$tp"); n=$(basename "$tp"); best=""; src="$tp"
-    for c in "$tp" "$d/$n"*; do
-      [ -f "$c" ] || continue
-      cm=$(stat -c %Y "$c" 2>/dev/null || echo 0)
-      if [ -z "$best" ] || [ "$cm" -gt "$best" ]; then best="$cm"; src="$c"; fi
-    done
-    cp "$src" "$sv" 2>/dev/null || continue
-    case "$tp" in *settings_global.xml)
-      "$MODDIR/bin/netgated" sanitize "$sv" 2>/dev/null || true;; esac
-    umount "$tp" 2>/dev/null || { rm -f "$sv"; continue; }
-    cat "$sv" > "$tp" 2>/dev/null || true
-    rm -f "$sv"
     case "$tp" in
-      *persistent_properties)
-        /data/adb/ksu/bin/resetprop -p persist.radio.airplane_mode_on true 2>/dev/null || true;;
+      "$PDIR")
+        if grep -qF " $PDIR tmpfs " /proc/mounts; then
+          umount "$PDIR" 2>/dev/null && ng_log "umount $PDIR" || ng_err "umount failed $PDIR"
+        fi
+        if "$NGD" proppin --check "$PDIR/persistent_properties" </dev/null >/dev/null 2>&1; then
+          ng_log "handoff: $PDIR/persistent_properties pinned (airplane_mode_on=true)"
+        else
+          ng_err "handoff: $PDIR/persistent_properties is NOT pinned — the next cold boot may start with radios on"
+        fi ;;
+      *)
+        if grep -qF " $tp " /proc/mounts; then
+          umount "$tp" 2>/dev/null && ng_log "umount $tp" || { ng_err "umount failed $tp"; continue; }
+        fi
+        if [ -f "$tp.bak" ]; then
+          mv -f "$tp.bak" "$tp" && ng_log "handoff: session copy promoted into $tp"
+        fi
+        case "$tp" in *settings_global.xml)
+          if "$NGD" sanitize --check "$tp" </dev/null >/dev/null 2>&1; then
+            ng_log "handoff: $tp pinned (airplane=1 wifi=0 mobile=0)"
+          else
+            ng_err "handoff: $tp is NOT pinned — the next cold boot may start with radios on"
+          fi;; esac ;;
     esac
-    case "$tp" in /data/system/users/0/settings_*)
-      for c in "$d/$n".new "$d/$n".tmp "$d/$n"??????; do
-        [ -f "$c" ] && [ "$c" != "$tp" ] && rm -f "$c" 2>/dev/null || true
-      done;; esac
-    ng_log "handoff flush: $tp"
-  done < "$TARGETS"
-fi
-
-if [ -f "$TARGETS" ]; then
-  # Unmount in reverse order.
-  tac "$TARGETS" 2>/dev/null | while read -r path; do
-    [ -n "$path" ] || continue
-    if mount | grep -F " on $path " >/dev/null 2>&1; then
-      umount "$path" 2>/dev/null && ng_log "umount $path" || ng_err "umount failed $path"
-    fi
   done
 fi
+if awk -v m="$ALIAS" '$5 == m { f = 1 } END { exit !f }' /proc/self/mountinfo; then
+  umount "$ALIAS" 2>/dev/null || ng_err "umount failed $ALIAS"
+fi
+rmdir "$ALIAS" 2>/dev/null || true
 
 if [ -d /dev/netgate ]; then
   for d in /dev/netgate/staging_*; do
@@ -70,5 +68,5 @@ if [ -d /dev/netgate ]; then
   rmdir /dev/netgate 2>/dev/null || true
 fi
 
-rm -f "$MARKER" "$TARGETS" "$STATE_DIR/baseline_md5"
+rm -f "$MARKER" "$TARGETS" "$STATE_DIR/baseline_md5" "$STATE_DIR/boot_pin" 2>/dev/null || true
 ng_log "bind mounts cleared"

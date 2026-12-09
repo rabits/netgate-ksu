@@ -281,43 +281,88 @@ void radio_json(sbuf *o)
 	          g_radio.desired_mobile ? "true" : "false");
 }
 
-/* bind-mount visibility: which of the pinned files are shadowed right now */
-int radio_mount_status_json(sbuf *o)
+/* bind-mount visibility: which of the pinned files are shadowed right now.
+ * persistent_properties is guarded by the /data/property directory cover
+ * (plus its alias to the real directory, without which session properties
+ * cannot reach the disk) or, as a fallback, by a file bind. */
+typedef struct { int pdir, pfile, alias, gset, sset, yset; } ng_mounts;
+static void mounts_scan(ng_mounts *m)
 {
-	int prop = 0, gset = 0, sset = 0, yset = 0;
+	memset(m, 0, sizeof *m);
 	FILE *mf = fopen("/proc/1/mounts", "r");
 	if (!mf)
 		mf = fopen("/proc/mounts", "r");
-	if (mf) {
-		char ln[512];
-		while (fgets(ln, sizeof ln, mf)) {
-			if (strstr(ln, " /data/property/persistent_properties "))
-				prop = 1;
-			else if (strstr(ln, " /data/system/users/0/settings_global.xml "))
-				gset = 1;
-			else if (strstr(ln, " /data/system/users/0/settings_secure.xml "))
-				sset = 1;
-			else if (strstr(ln, " /data/system/users/0/settings_system.xml "))
-				yset = 1;
-		}
-		fclose(mf);
+	if (!mf)
+		return;
+	char ln[512];
+	while (fgets(ln, sizeof ln, mf)) {
+		if (strstr(ln, " /data/property tmpfs "))
+			m->pdir = 1;
+		else if (strstr(ln, " /data/property/persistent_properties "))
+			m->pfile = 1;
+		else if (strstr(ln, " /dev/netgate/real_property "))
+			m->alias = 1;
+		else if (strstr(ln, " /data/system/users/0/settings_global.xml "))
+			m->gset = 1;
+		else if (strstr(ln, " /data/system/users/0/settings_secure.xml "))
+			m->sset = 1;
+		else if (strstr(ln, " /data/system/users/0/settings_system.xml "))
+			m->yset = 1;
 	}
+	fclose(mf);
+}
+static int mounts_prop_ok(const ng_mounts *m) { return (m->pdir && m->alias) || m->pfile; }
+
+int radio_mount_status_json(sbuf *o)
+{
+	ng_mounts m;
+	mounts_scan(&m);
+	int prop = mounts_prop_ok(&m), gset = m.gset, sset = m.sset, yset = m.yset;
 	int ok = prop && gset && sset && yset;
+	/* boot_pin: mount_netgate.sh wrote and verified the airplane-first
+	 * values into the real files under the binds (state/boot_pin) */
+	int pin_g = 0, pin_p = 0;
+	FILE *pf = fopen("/data/adb/modules/netgate_ksu/state/boot_pin", "r");
+	if (pf) {
+		char ln[160];
+		while (fgets(ln, sizeof ln, pf)) {
+			if (!strncmp(ln, "settings_global ok ", 19))
+				pin_g = 1;
+			else if (!strncmp(ln, "persistent_properties ok ", 25))
+				pin_p = 1;
+		}
+		fclose(pf);
+	}
+	/* what the next boot reads, checked live where it can be reached: a
+	 * session .bak replaces settings_global.xml at boot, and the real
+	 * property file sits behind the alias (paths in init's namespace) */
+	struct stat bs;
+	const char *bak = "/proc/1/root/data/system/users/0/settings_global.xml.bak";
+	if (gset && stat(bak, &bs) == 0)
+		pin_g = ng_abx_secure_file(bak, 1) == 0;
+	if (m.pdir && m.alias)
+		pin_p = ng_prop_pin_file("/proc/1/root/dev/netgate/real_property/persistent_properties", 1) == 0;
 	sb_printf(o, "\"mounts\":{\"persistent_properties\":%s,"
+	             "\"property_mode\":\"%s\","
 	             "\"settings_global\":%s,\"settings_secure\":%s,"
-	             "\"settings_system\":%s,\"all\":%s}",
-	          prop ? "true" : "false", gset ? "true" : "false",
+	             "\"settings_system\":%s,\"all\":%s,\"boot_pin\":%s}",
+	          prop ? "true" : "false",
+	          m.pdir && m.alias ? "dir" : m.pfile ? "file" : m.pdir ? "dir-no-alias" : "none",
+	          gset ? "true" : "false",
 	          sset ? "true" : "false", yset ? "true" : "false",
-	          ok ? "true" : "false");
+	          ok ? "true" : "false", pin_g && pin_p ? "true" : "false");
 	return ok;
 }
 
 /* ---- bind-pin watchdog -------------------------------------------------
  * Boot churn (vold re-links, apexd activation) can steal our binds even
- * after a successful mount. If the service mounted (marker present) but
- * the shadowing is gone, remount and re-pin the tmpfs copies to the
- * desired state so the persistence contract holds for the whole session.
+ * after a successful mount. If the service mounted (marker present) but a
+ * shadow is gone, re-run mount_netgate.sh in merge mode: it binds only the
+ * missing targets and pins the real file under each new bind directly
+ * (held fd + ABX sanitizer), so the next cold boot is guarded again. The
+ * live radios are not touched: after the boot restore they are the user's.
  */
+#define NG_MODDIR "/data/adb/modules/netgate_ksu"
 void radio_bind_watch(void)
 {
 	static long long last = 0;
@@ -328,34 +373,26 @@ void radio_bind_watch(void)
 		return;
 	last = now;
 	struct stat st;
-	if (stat("/data/adb/modules/netgate_ksu/state/mounted", &st) != 0)
+	if (stat(NG_MODDIR "/state/mounted", &st) != 0)
 		return; /* binds were never established this boot */
-	char out[256];
 	/* all four targets must be shadowed — a partial bind set (one target
 	 * stolen) leaves the framework writing to the real file unshielded */
-	int rc = run_sh_out(
-		"grep -cE ' /data/(system/users/0/settings_(global|secure|system)"
-		"\\.xml|property/persistent_properties) ' /proc/1/mounts "
-		"2>/dev/null", out, sizeof out);
-	if (rc == 0 && out[0] >= '4')
+	ng_mounts m;
+	mounts_scan(&m);
+	if (m.gset && m.sset && m.yset && mounts_prop_ok(&m))
 		return; /* fully shadowed */
-	ng_log("bind-pin lost — remounting (watchdog)");
+	ng_log("bind-pin lost (prop=%d/%d alias=%d global=%d secure=%d system=%d) — remounting (watchdog)",
+	       m.pdir, m.pfile, m.alias, m.gset, m.sset, m.yset);
+	int rc;
 	run_sh("dmesg 2>/dev/null | grep -iE 'unmount|vold|apexd' | tail -3 "
 	       ">> /data/adb/netgate_ksu/theft.log");
-	/* tmpfs copies re-seed from the real files. During the boot-locked
-	 * window the framework may have written the UNPINNED (corrupted for
-	 * our purpose) state into real /data through the theft gap — re-pin
-	 * the boot-in-airplane baseline while the pipeline has not yet
-	 * unlocked; after unlock the re-seeded values are the truth. */
-	struct stat st2;
-	if (stat("/data/adb/netgate_ksu/boot-locked", &st2) == 0) {
-		run_sh("settings put global airplane_mode_on 1");
-		run_sh("settings put global wifi_on 0");
-		run_sh("settings put global mobile_data 0");
-		ng_log("bind-pin restored + re-pinned to airplane (boot-locked)");
-	} else {
-		ng_log("bind-pin restored (contents re-seeded from real files)");
-	}
+	rc = run_sh("NG_SINGLE_OK=1 MODDIR=" NG_MODDIR " sh " NG_MODDIR
+	            "/scripts/mount_netgate.sh </dev/null >> " NG_MODDIR
+	            "/netgate.log 2>&1");
+	if (rc == 0)
+		ng_log("bind-pin restored (watchdog)");
+	else
+		ng_log("bind-pin remount FAILED rc=%d — see netgate.log", rc);
 }
 
 

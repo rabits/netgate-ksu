@@ -135,7 +135,19 @@ async function loadStatus() {
   const dots = [['persistent_properties', m.persistent_properties], ['settings_global', m.settings_global],
                 ['settings_secure', m.settings_secure], ['settings_system', m.settings_system]];
   $('bindDots').innerHTML = dots.map(([k, v]) =>
-    `<span class="dot ${v ? 'ok' : 'off'}" title="Shadow of ${k}: ${v ? 'active — framework writes are contained' : 'MISSING — daemon will remount'}"></span>${k.replace('settings_', '')}`).join('  ');
+    `<span class="dot ${v ? 'ok' : 'off'}" title="Shadow of ${k}: ${v ? 'active — framework writes are contained' : 'MISSING — daemon will remount'}"></span>${k.replace('settings_', '')}`).join('  ') +
+    `  <span class="dot ${m.boot_pin ? 'ok' : 'off'}" title="${m.boot_pin
+      ? 'The real files say airplane ON, WiFi and mobile data OFF: a reboot starts offline until the firewall is up'
+      : 'NOT verified: the next reboot may start with WiFi/LTE on before the firewall. See netgate.log (boot pin)'}"></span>next boot offline` +
+    (() => {
+      const p = stStatus?.persist || {};
+      const errs = Object.entries(p).filter(([, v]) => v.err).map(([k, v]) => `${k}: ${v.err}`);
+      const ok = Object.keys(p).length && !errs.length && m.property_mode === 'dir';
+      const title = ok ? 'Settings and properties changed in this session are written to disk as they change (radios pinned): they survive any reboot, a crash included'
+        : m.property_mode !== 'dir' ? 'Property directory not covered: session property changes are not saved. See netgate.log'
+        : 'Session changes are NOT reaching the disk: ' + errs.join('; ');
+      return `  <span class="dot ${ok ? 'ok' : 'off'}" title="${title}"></span>session saved`;
+    })();
 }
 
 $('btnEnforce').onclick = async () => { await ctl('mode', { mode: 'enforce' }); toast('enforce: traffic without rules is blocked'); loadStatus(); };

@@ -198,6 +198,8 @@ static void status_json(sbuf *o)
 		sb_puts(o, ",");
 		radio_mount_status_json(o);
 	}
+	sb_puts(o, ",");
+	persist_json(o);
 	sb_puts(o, "}");
 }
 

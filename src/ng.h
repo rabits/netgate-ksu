@@ -342,9 +342,28 @@ int  radio_mount_status_json(sbuf *o);
 void radio_bind_watch(void);
 int  radio_unlock_run(int timeout_s, const char *desired_path);
 void radio_reconcile(const char *desired_path);
-int  ng_abx_secure_file(const char *path);
+int  ng_abx_secure_file(const char *path, int check_only);
+#define NG_ABX_PIN 1 /* rewrite the radio keys for an offline cold boot */
+int  ng_abx_pin_buf(const unsigned char *in, size_t n, int flags,
+                    unsigned char **out, size_t *outn);
+int  ng_prop_pin_buf(const unsigned char *in, size_t n,
+                     unsigned char **out, size_t *outn);
+int  ng_prop_pin_file(const char *path, int check_only);
+int  ng_write_atomic_at(const char *dir, const char *name, const void *buf,
+                        size_t len, int uid, int gid, int mode);
 int  conf_flag(const char *key, int dflt);
 void radio_redrive(void);
+
+/* ---------- persist.c ---------- */
+void persist_set_paths(const char *users, const char *pdir, const char *preal,
+                       int test_mode);
+int  persist_init(void);
+int  persist_fd(void);
+void persist_on_event(void);
+void persist_tick(long long now);
+void persist_flush(void);
+int  persist_pending(void);
+void persist_json(sbuf *o);
 
 /* ---------- api.c ---------- */
 int  api_start(const char *sockpath);

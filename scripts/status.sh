@@ -13,7 +13,9 @@ echo "=== netgate-ksu status ==="
 echo "kernelsu: $(grep -q '^kernelsu ' /proc/modules 2>/dev/null && echo loaded || echo MISSING)"
 echo "config: AUTO_START=$AUTO_START AUTO_MOUNT=$AUTO_MOUNT AUTO_FIREWALL=$AUTO_FIREWALL AUTO_UNLOCK=$AUTO_UNLOCK"
 echo "bind marker: $([ -f "$STATE_DIR/mounted" ] && echo active || echo inactive)"
-echo "real md5 persistent_properties=$([ -f "$STATE_DIR/baseline_md5" ] && head -1 "$STATE_DIR/baseline_md5" | awk '{print $1}' || echo n/a)"
+echo "boot pin (real files, next cold boot): $( [ -s "$STATE_DIR/boot_pin" ] && tr '\n' ';' < "$STATE_DIR/boot_pin" || echo 'not recorded')"
+echo "property cover: $(grep -qF ' /data/property tmpfs ' /proc/1/mounts && echo directory || { grep -qF ' /data/property/persistent_properties ' /proc/1/mounts && echo 'file bind (session props not saved)' || echo none; })"
+echo "session on disk (next boot promotes): $(cd /data/system/users/0 2>/dev/null && ls settings_*.xml.bak 2>/dev/null | tr '\n' ' ' || true)"
 echo "---"
 if daemon_running; then
   ctl status | tr ',' '\n' | sed 's/^/  /'
