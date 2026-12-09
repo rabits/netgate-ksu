@@ -1,0 +1,7 @@
+com.test.allowed 10101 0 /data/user/0/com.test.allowed default:targetSdkVersion=34 3003 0 1
+com.test.other 10102 0 /data/user/0/com.test.other default:targetSdkVersion=34 3003 0 1
+com.test.killed 10103 0 /data/user/0/com.test.killed default:targetSdkVersion=34 3003 0 1
+com.test.denyhost 10104 0 /data/user/0/com.test.denyhost default:targetSdkVersion=34 3003 0 1
+com.test.ask 10105 0 /data/user/0/com.test.ask default:targetSdkVersion=34 3003 0 1
+com.test.full 10106 0 /data/user/0/com.test.full default:targetSdkVersion=34 3003 0 1
+com.test.shared 10101 0 /data/user/0/com.test.shared default:targetSdkVersion=34 3003 0 1

@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "mode": "enforce",
+  "default": "deny",
+  "prompt_timeout_ms": 60000,
+  "dns_open_default": true,
+  "learn_floor_s": 3600,
+  "upstream_dns": ["223.5.5.5", "8.8.8.8"],
+  "apps": [
+    { "pkg": "system", "hosts": [
+      { "host": "time.android.com", "action": "allow", "desc": "NTP" } ] },
+    { "pkg": "com.example.weather", "hosts": [
+      { "host": "=api.weather.example", "action": "allow" } ] },
+    { "pkg": "com.example.chat", "action": "allow" },
+    { "pkg": "com.example.notes", "action": "ask" },
+    { "pkg": "com.example.bank", "action": "kill" }
+  ],
+  "ip_rules": []
+}

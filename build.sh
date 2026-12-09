@@ -9,7 +9,9 @@ SYS=$NDK/sysroot
 ANDROID_API=${ANDROID_API:-33}
 OUT=out
 BPF_INC="-I bpf -I $SYS/usr/include/aarch64-linux-android"
-ROM_NETD=${ROM_NETD:-../../UNPACKED_ROM_V5_9.0.1.160/system/system/system/bin/netd}
+# netd of the ROM the phone runs (device MagicOS 10.0.0.165 ships the same
+# netd binary as the 10.0.0.168 dump; customize.sh checks the hash on-device)
+ROM_NETD=${ROM_NETD:-../../UNPACKED_ROM_V5_10.0.0.168/system/system/system/bin/netd}
 
 mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot"
 
@@ -20,7 +22,7 @@ echo "== bpf object =="
 	-c bpf/netgate_obs.bpf.c -o "$OUT/bpf/netgate_obs.bpf.o" $BPF_INC
 
 echo "== netgated (static aarch64) =="
-SRC="src/main.c src/util.c src/json.c src/bp.c src/dns.c src/pol.c src/mon.c src/fw.c src/radio.c src/api.c"
+SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c"
 "$CC" --target=aarch64-linux-android$ANDROID_API --sysroot="$SYS" \
 	-O2 -Wall -Wextra -Wno-unused-parameter -static \
 	-Isrc -Ibpf $SRC -o "$OUT/bin/netgated"
@@ -28,6 +30,8 @@ SRC="src/main.c src/util.c src/json.c src/bp.c src/dns.c src/pol.c src/mon.c src
 
 echo "== patched netd =="
 python3 tools/patch_netd.py "$ROM_NETD" "$OUT/system/bin/netd"
+# customize.sh installs the patched netd only over this exact stock binary
+sha256sum "$ROM_NETD" | cut -d' ' -f1 > "$OUT/config/netd.stock.sha256"
 
 echo "== stage module =="
 cp module.prop customize.sh service.sh autostart.sh action.sh uninstall.sh system.prop "$OUT/"

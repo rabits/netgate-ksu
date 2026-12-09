@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -58,11 +59,12 @@ typedef struct {
 	int fd;
 	uint32_t id; /* kernel prog id (QUERY reports ids, not fds) */
 	enum bpf_attach_type attach;
+	int cgroup;  /* attached to the cgroup root (else: pinned only) */
 } bprog;
 
 static bmap g_maps[16];
 static int g_nmaps;
-static bprog g_progs[8];
+static bprog g_progs[12];
 static int g_nprogs;
 
 static int pin_lookup(const char *map);
@@ -96,7 +98,7 @@ int bp_fd(const char *map_name) { return map_fd(map_name); }
 int bp_ring_fd(void) { return map_fd("events"); }
 
 static int map_create(const char *name, uint32_t type, uint32_t ks, uint32_t vs,
-                      uint32_t max)
+                      uint32_t max, uint32_t mflags)
 {
 	union bpf_attr a;
 	memset(&a, 0, sizeof a);
@@ -104,6 +106,7 @@ static int map_create(const char *name, uint32_t type, uint32_t ks, uint32_t vs,
 	a.key_size = ks;
 	a.value_size = vs;
 	a.max_entries = max;
+	a.map_flags = mflags;
 	snprintf(a.map_name, sizeof a.map_name, "%.15s", name);
 	int fd = sys_bpf(BPF_MAP_CREATE, &a, sizeof a);
 	if (fd < 0)
@@ -114,14 +117,21 @@ static int map_create(const char *name, uint32_t type, uint32_t ks, uint32_t vs,
 	return fd;
 }
 
-struct secdef { const char *sec; enum bpf_attach_type attach; uint32_t ptype; };
+/* cgroup programs first: their SECMAP index is the bit in attach_mask
+ * (status/UI expect 31 = all five attached). Socket filters are not
+ * attached anywhere; they are pinned and referenced by the DD chain. */
+struct secdef { const char *sec; enum bpf_attach_type attach; uint32_t ptype;
+                int cgroup; };
 static const struct secdef SECMAP[] = {
-	{ "cgroup/connect4", BPF_CGROUP_INET4_CONNECT, BPF_PROG_TYPE_CGROUP_SOCK_ADDR },
-	{ "cgroup/connect6", BPF_CGROUP_INET6_CONNECT, BPF_PROG_TYPE_CGROUP_SOCK_ADDR },
-	{ "cgroup/sendmsg4", BPF_CGROUP_UDP4_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR },
-	{ "cgroup/sendmsg6", BPF_CGROUP_UDP6_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR },
-	{ "cgroup/egress",   BPF_CGROUP_INET_EGRESS,   BPF_PROG_TYPE_CGROUP_SKB },
+	{ "cgroup/connect4", BPF_CGROUP_INET4_CONNECT, BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/connect6", BPF_CGROUP_INET6_CONNECT, BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/sendmsg4", BPF_CGROUP_UDP4_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/sendmsg6", BPF_CGROUP_UDP6_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/egress",   BPF_CGROUP_INET_EGRESS,   BPF_PROG_TYPE_CGROUP_SKB, 1 },
+	{ "socket/ng_xt4",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
+	{ "socket/ng_xt6",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
 };
+#define N_CGROUP_PROGS 5
 
 static int prog_load_one(binx *insns, size_t cnt, const char *license,
                          uint32_t prog_type, uint32_t expected_attach)
@@ -209,10 +219,16 @@ int bp_load_object(const char *path)
 			ng_log("bpf: map %s reused", nm);
 			continue; /* owned by an earlier-loaded object */
 		}
+		uint32_t mflags = *(uint32_t *)(def + 16);
 		if (ks == 0 && vs == 0 && max > 0)
-			fd = map_create(nm, BPF_MAP_TYPE_RINGBUF, 0, 0, max);
-		else
-			fd = map_create(nm, type == BPF_MAP_TYPE_ARRAY ? BPF_MAP_TYPE_ARRAY : BPF_MAP_TYPE_HASH, ks, vs, max);
+			type = BPF_MAP_TYPE_RINGBUF;
+		else if (type != BPF_MAP_TYPE_ARRAY && type != BPF_MAP_TYPE_HASH &&
+		         type != BPF_MAP_TYPE_LRU_HASH &&
+		         type != BPF_MAP_TYPE_LPM_TRIE)
+			type = BPF_MAP_TYPE_HASH;
+		if (type == BPF_MAP_TYPE_LPM_TRIE)
+			mflags |= BPF_F_NO_PREALLOC;
+		fd = map_create(nm, type, ks, vs, max, mflags);
 		if (fd < 0) { free(buf); return -1; }
 		snprintf(g_maps[g_nmaps].name, 32, "%s", nm);
 		g_maps[g_nmaps].fd = fd;
@@ -431,11 +447,17 @@ int bp_load_object(const char *path)
 
 		int fd = prog_load_one(insns, total / 8, lic, sd->ptype, sd->attach);
 		free(insns);
+		if (fd < 0 && !sd->cgroup) {
+			/* xt matchers are optional: DD falls back to iptables rows */
+			ng_log("bpf: %s unavailable, DD uses the iptables fallback", nm);
+			continue;
+		}
 		if (fd < 0) { free(buf); return -1; }
-		if (g_nprogs < 8) {
+		if (g_nprogs < 12) {
 			snprintf(g_progs[g_nprogs].sec, 64, "%s", nm);
 			g_progs[g_nprogs].fd = fd;
 			g_progs[g_nprogs].attach = sd->attach;
+			g_progs[g_nprogs].cgroup = sd->cgroup;
 			{
 				struct bpf_prog_info pi;
 				memset(&pi, 0, sizeof pi);
@@ -463,6 +485,8 @@ int bp_attach_all(const char *cgroup_path)
 		return -1;
 	}
 	for (int i = 0; i < g_nprogs; i++) {
+		if (!g_progs[i].cgroup)
+			continue;
 		union bpf_attr a;
 		memset(&a, 0, sizeof a);
 		a.target_fd = fd;
@@ -486,20 +510,99 @@ int bp_attach_all(const char *cgroup_path)
 	return 0;
 }
 
-void bp_detach_all(const char *cgroup_path)
+/* Detach every program named "netgate" attached directly to the cgroup.
+ * keep_own: spare the programs this process loaded. Used by `serve` after
+ * its own attach (a crashed daemon's set stays attached under
+ * BPF_F_ALLOW_MULTI and keeps enforcing its stale maps), and by `detach`
+ * (a fresh process: everything of ours goes). Programs of netd and others
+ * have other names and are never touched. Returns how many went. */
+static int walk_named(const char *cgroup_path, int detach, int keep_own);
+
+int bp_detach_named(const char *cgroup_path, int keep_own)
 {
-	int fd = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (fd < 0)
-		return;
-	for (int i = 0; i < g_nprogs; i++) {
+	return walk_named(cgroup_path, 1, keep_own);
+}
+
+/* programs named "netgate" attached to the cgroup (expect N_CGROUP_PROGS;
+ * more means a previous run's set is still live) */
+int bp_count_named(const char *cgroup_path)
+{
+	return walk_named(cgroup_path, 0, 0);
+}
+
+static int walk_named(const char *cgroup_path, int detach, int keep_own)
+{
+	int cg = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (cg < 0)
+		return -1;
+	int n = 0;
+	for (unsigned t = 0; t < N_CGROUP_PROGS; t++) {
+		uint32_t ids[64];
 		union bpf_attr a;
 		memset(&a, 0, sizeof a);
-		a.target_fd = fd;
-		a.attach_bpf_fd = g_progs[i].fd;
-		a.attach_type = g_progs[i].attach;
-		sys_bpf(BPF_PROG_DETACH, &a, sizeof a);
+		a.query.target_fd = cg;
+		a.query.attach_type = SECMAP[t].attach;
+		a.query.prog_ids = (uint64_t)(uintptr_t)ids;
+		a.query.prog_cnt = 64;
+		if (sys_bpf(BPF_PROG_QUERY, &a, sizeof a) < 0)
+			continue;
+		for (uint32_t i = 0; i < a.query.prog_cnt && i < 64; i++) {
+			int own = 0;
+			for (int p = 0; p < g_nprogs; p++)
+				own |= g_progs[p].id && g_progs[p].id == ids[i];
+			if (own && keep_own)
+				continue;
+			union bpf_attr g;
+			memset(&g, 0, sizeof g);
+			g.prog_id = ids[i];
+			int pfd = sys_bpf(BPF_PROG_GET_FD_BY_ID, &g, sizeof g);
+			if (pfd < 0)
+				continue;
+			struct bpf_prog_info pi;
+			memset(&pi, 0, sizeof pi);
+			union bpf_attr qi;
+			memset(&qi, 0, sizeof qi);
+			qi.info.bpf_fd = (uint32_t)pfd;
+			qi.info.info = (uint64_t)(uintptr_t)&pi;
+			qi.info.info_len = sizeof pi;
+			int ours = sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &qi, sizeof qi) == 0 &&
+			           !strcmp(pi.name, "netgate");
+			if (ours && !detach) {
+				n++;
+			} else if (ours) {
+				union bpf_attr d;
+				memset(&d, 0, sizeof d);
+				d.target_fd = cg;
+				d.attach_bpf_fd = pfd;
+				d.attach_type = SECMAP[t].attach;
+				if (sys_bpf(BPF_PROG_DETACH, &d, sizeof d) == 0)
+					n++;
+				else
+					ng_log("bpf: detach id %u: %s", ids[i], strerror(errno));
+			}
+			close(pfd);
+		}
 	}
-	close(fd);
+	close(cg);
+	return n;
+}
+
+/* remove the bpffs pins (maps live on while a program still uses them) */
+void bp_unpin_all(const char *dir)
+{
+	DIR *d = opendir(dir);
+	if (!d)
+		return;
+	struct dirent *e;
+	char path[512];
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+		unlink(path);
+	}
+	closedir(d);
+	rmdir(dir);
 }
 
 int bp_query_attached(void)
@@ -509,7 +612,7 @@ int bp_query_attached(void)
 		return -1;
 	int mask = 0;
 	uint32_t ids[16];
-	for (unsigned t = 0; t < sizeof SECMAP / sizeof SECMAP[0]; t++) {
+	for (unsigned t = 0; t < N_CGROUP_PROGS; t++) {
 		union bpf_attr a;
 		memset(&a, 0, sizeof a);
 		a.query.target_fd = fd;
@@ -531,7 +634,7 @@ int bp_query_attached(void)
 
 int bp_verify_attach(void)
 {
-	return bp_query_attached() == (int)((1u << (sizeof SECMAP / sizeof SECMAP[0])) - 1);
+	return bp_query_attached() == (int)((1u << N_CGROUP_PROGS) - 1);
 }
 
 void bp_pin_all(const char *dir)
@@ -628,177 +731,6 @@ int bp_next(const char *map, const void *k, void *nk)
 	return sys_bpf(BPF_MAP_GET_NEXT_KEY, &a, sizeof a) == 0 ? 0 : -1;
 }
 
-void bp_set_flags(void)
-{
-	struct ng_flags f;
-	uint32_t z = 0;
-	memset(&f, 0, sizeof f);
-	f.mode = g_pol.mode_enforce ? NG_MODE_ENFORCE : NG_MODE_MONITOR;
-	f.daemon_uid = getuid();
-	f.default_allow = g_pol.app_default == ACT_ALLOW;
-	int rc = bp_update("flags", &z, &f);
-	if (rc)
-		ng_log("bpf: flags write rc=%d errno=%s", rc, strerror(errno));
-}
-
-/* ---- policy map building ---- */
-static void add_pol(uint32_t uid, int fam, const void *addr, uint8_t proto,
-                    uint16_t port, uint32_t rule_id, int deny, long long expires_ms)
-{
-	struct ng_verdict v;
-	struct timespec ts;
-	memset(&v, 0, sizeof v);
-	v.action = deny ? NG_ACT_DENY : NG_ACT_ALLOW;
-	v.proto = proto;
-	v.dport = port;
-	v.rule_id = rule_id;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	if (expires_ms)
-		v.expires_ns = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec +
-		               (uint64_t)(expires_ms - now_ms()) * 1000000LL;
-	if (fam == 4) {
-		struct ng_key4 k = { .uid = uid };
-		memcpy(&k.daddr, addr, 4);
-		bp_update("pol4", &k, &v);
-	} else {
-		struct ng_key6 k = { .uid = uid };
-		memcpy(k.daddr, addr, 16);
-		bp_update("pol6", &k, &v);
-	}
-}
-
-/* learned (from DNS gate) allow/deny IP entries */
-typedef struct {
-	uint32_t uid;
-	int fam;
-	uint8_t addr[16];
-	uint8_t proto;
-	uint16_t port;
-	long long expires_ms;
-	uint32_t rule_id;
-	int deny;
-} learn_e;
-static learn_e learn[4096];
-static int n_learn;
-
-void bp_clear_learn(void) { n_learn = 0; }
-
-int bp_add_learn(uint32_t uid, int fam, const void *addr, uint8_t proto,
-                 uint16_t port, long long expires_ms, uint32_t rule_id, int deny)
-{
-	learn_e *e = NULL;
-	for (int i = 0; i < n_learn; i++) {
-		if (learn[i].uid == uid && learn[i].fam == fam &&
-		    !memcmp(learn[i].addr, addr, fam == 4 ? 4 : 16) &&
-		    learn[i].proto == proto && learn[i].port == port) {
-			e = &learn[i];
-			break;
-		}
-	}
-	if (!e) {
-		if (n_learn >= (int)(sizeof learn / sizeof learn[0]))
-			return -1;
-		e = &learn[n_learn++];
-		e->uid = uid; e->fam = fam; e->proto = proto; e->port = port;
-		memcpy(e->addr, addr, fam == 4 ? 4 : 16);
-	}
-	e->expires_ms = expires_ms;
-	e->rule_id = rule_id;
-	e->deny = deny;
-	add_pol(uid, fam, addr, proto, port, rule_id, deny, expires_ms);
-	return 0;
-}
-
-static void wipe_map(const char *name, uint8_t *k)
-{
-	while (bp_next(name, NULL, k) == 0)
-		bp_delete(name, k);
-}
-
-void pol_apply_bpf(void)
-{
-	uint8_t k[28];
-	wipe_map("pol4", k);
-	wipe_map("pol6", k);
-	wipe_map("uid_action", k);
-	n_learn = 0;
-
-	bp_set_flags();
-	/* Infrastructure: the gate's own upstream DNS servers are always
-	 * reachable — no user rule needed (resolve path stays open even
-	 * under default-deny; IPs come from policy.json upstream_dns). */
-	for (int i2 = 0; i2 < NG_MAX_UPSTREAM; i2++) {
-		const char *u = g_pol.upstream[i2];
-		if (!u[0]) continue;
-		char ipb[64]; snprintf(ipb, sizeof ipb, "%s", u);
-		char *cl = strchr(ipb, ':'); if (cl) *cl = 0;
-		struct in_addr a4; struct in6_addr a6;
-		if (inet_pton(AF_INET, ipb, &a4) == 1)
-			add_pol(0xfffffffeU, 4, &a4, 0, 0, 0, 0, 0);
-		else if (inet_pton(AF_INET6, ipb, &a6) == 1)
-			add_pol(0xfffffffeU, 6, &a6, 0, 0, 0, 0, 0);
-	}
-
-	for (int i = 0; i < g_pol.n_apps; i++) {
-		app_rule *a = &g_pol.apps[i];
-		if (!a->enabled || a->def == ACT_ASK)
-			continue;
-		uint32_t uid = a->uid_base;
-		if (uid == 0xffffffffu)
-			uid = pol_uid_of(a->pkg);
-		if (uid == 0xffffffffu)
-			continue;
-		struct ng_uid_act ua;
-		memset(&ua, 0, sizeof ua);
-		ua.action = a->def == ACT_ALLOW ? NG_ACT_ALLOW : NG_ACT_DENY;
-		bp_update("uid_action", &uid, &ua);
-	}
-
-	for (int i = 0; i < g_pol.n_ipr; i++) {
-		ip_rule *r = &g_pol.ipr[i];
-		if (!r->enabled)
-			continue;
-		if (r->prefix && r->prefix != (r->fam == 4 ? 32 : 128))
-			continue; /* CIDR expansion: v1.x */
-		uint32_t uid = r->uid;
-		if (uid == 0xffffffffu && r->pkg[0])
-			uid = pol_uid_of(r->pkg);
-		if (uid == 0xffffffffu)
-			uid = 0xfffffffeU; /* NG_UID_ANY wildcard rows */
-		add_pol(uid, r->fam, r->fam == 4 ? (void *)&r->ip4 : (void *)r->ip6,
-		        r->proto, r->port, r->rule_id, r->action == ACT_DENY,
-		        r->expires_ms);
-	}
-}
-
-/* expire learned entries against the userspace mirror */
-void pol_sweep_learn(void)
-{
-	long long now = now_ms();
-	for (int i = 0; i < n_learn; i++) {
-		if (learn[i].expires_ms && learn[i].expires_ms < now) {
-			add_pol(learn[i].uid, learn[i].fam, learn[i].addr,
-			        learn[i].proto, learn[i].port, learn[i].rule_id,
-			        learn[i].deny, now); /* already-past -> stale in kernel */
-			uint8_t kk[24];
-			if (learn[i].fam == 4) {
-				struct ng_key4 k = { .uid = learn[i].uid };
-				memcpy(&k.daddr, learn[i].addr, 4);
-				memcpy(kk, &k, sizeof k);
-				bp_delete("pol4", kk);
-			} else {
-				struct ng_key6 k = { .uid = learn[i].uid };
-				memcpy(k.daddr, learn[i].addr, 16);
-				memcpy(kk, &k, sizeof k);
-				bp_delete("pol6", kk);
-			}
-			learn[i] = learn[n_learn - 1];
-			n_learn--;
-			i--;
-		}
-	}
-}
-
 /* ---- ring buffer consumer ---- */
 
 static uint64_t eq_rpos;
@@ -819,8 +751,8 @@ int bp_drain_events(void)
 	int n = 0;
 	if (bp_get("eq_wpos", &z, &w) < 0)
 		return 0;
-	if (eq_rpos == 0 && w > NG_EQ_SLOTS)
-		eq_rpos = w - NG_EQ_SLOTS; /* resync after wrap */
+	if (w > eq_rpos + NG_EQ_SLOTS)
+		eq_rpos = w - NG_EQ_SLOTS; /* writer lapped us: oldest intact slot */
 	while (eq_rpos < w) {
 		struct ng_event ev;
 		uint32_t slot = (uint32_t)(eq_rpos % NG_EQ_SLOTS);
@@ -834,72 +766,13 @@ int bp_drain_events(void)
 	return n;
 }
 
-/* ---- rule hit accounting: fold in-map counters into userspace policy ----
- * Verdicts in map_pol4/pol6 carry {rule_id, hits}; the hooks bump hits on
- * every match. We snapshot per-rule totals and feed the delta to
- * pol_note_hits(), so once_rules expire and the Rules tab shows truth. */
-struct bp_hitrow { uint32_t id, tot; };
-static struct bp_hitrow hit_prev[512];
-int bp_hits_snapshot(struct bp_hitrow *out, int max);
-int bp_hits_snapshot(struct bp_hitrow *out, int max)
+/* 1 when both xt matcher programs are loaded and pinned (DD can use them) */
+int bp_xt_ready(void)
 {
 	int n = 0;
-	for (int i = 0; i < 512 && n < max; i++)
-		if (hit_prev[i].id && hit_prev[i].tot)
-			out[n++] = hit_prev[i];
-	return n;
-}
-
-void bp_harvest_hits(void)
-{
-	uint32_t acc[512];
-	uint32_t acc_id[512];
-	int acc_n = 0;
-	uint8_t key[32], nkey[32];
-	const int ks[2] = { 8, 20 };
-	for (int mi = 0; mi < 2; mi++) {
-		const char *map = mi ? "pol6" : "pol4";
-		int ksx = ks[mi];
-		int have = bp_next(map, NULL, nkey) == 0; /* first key */
-		int it = 0;
-		while (have && it++ < 20000) {
-			uint8_t val[40];
-			if (bp_get(map, nkey, val) == 0) {
-				uint32_t rid, hits;
-				memcpy(&rid, val + 4, 4);   /* ng_verdict.rule_id */
-				memcpy(&hits, val + 12, 4); /* ng_verdict.hits    */
-				if (rid) {
-					int q;
-					for (q = 0; q < acc_n; q++)
-						if (acc_id[q] == rid) { acc[q] += hits; break; }
-					if (q == acc_n && acc_n < 512) {
-						acc_id[acc_n] = rid;
-						acc[acc_n++] = hits;
-					}
-				}
-			}
-			memcpy(key, nkey, (size_t)ksx);
-			have = bp_next(map, key, nkey);
-		}
-	}
-	for (int q = 0; q < acc_n; q++) {
-		int k;
-		for (k = 0; k < 512; k++)
-			if (hit_prev[k].id == acc_id[q])
-				break;
-		uint32_t delta = 0;
-		if (k < 512) {
-			delta = acc[q] >= hit_prev[k].tot ? acc[q] - hit_prev[k].tot : acc[q];
-			hit_prev[k].tot = acc[q];
-		} else {
-			for (k = 0; k < 512; k++)
-				if (!hit_prev[k].id || hit_prev[k].tot > acc[q])
-					break;
-			hit_prev[k].id = acc_id[q];
-			hit_prev[k].tot = acc[q];
-			delta = acc[q]; /* adopt counters predating our first sight */
-		}
-		if (delta)
-			pol_note_hits(acc_id[q], delta);
-	}
+	for (int i = 0; i < g_nprogs; i++)
+		if (!strcmp(g_progs[i].sec, "socket/ng_xt4") ||
+		    !strcmp(g_progs[i].sec, "socket/ng_xt6"))
+			n++;
+	return n == 2;
 }

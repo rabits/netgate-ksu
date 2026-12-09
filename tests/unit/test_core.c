@@ -1,0 +1,895 @@
+/* test_core.c — host tests for the policy plane, DNS gate, history and API.
+ *
+ * Runs the real pol.c / plane.c / dns.c / mon.c / hist.c / fw.c / route.c
+ * against fake BPF maps (fake_bp.c), a fake upstream DNS server and real
+ * loopback sockets. API replies are dumped to $OUT/api_*.json for a strict
+ * JSON check by run.sh.
+ */
+#include "ng.h"
+#include "fake_bp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <poll.h>
+#include <time.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+
+extern int ng_quiet;
+
+static int fails, checks;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; \
+	printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
+	printf("\n"); } } while (0)
+
+static const char *OUTDIR = ".";
+
+/* ---------------- fake upstream ---------------- */
+typedef struct { const char *name; uint16_t type; const char *data; uint32_t ttl;
+                 const char *cname; } zrec;
+static const zrec zone[] = {
+	{ "example.com", 1, "93.184.216.34", 300, NULL },
+	{ "api.example.com", 1, "93.184.216.35", 120, "edge.example.net" },
+	{ "ads.example.com", 1, "198.51.100.7", 60, NULL },
+	{ "blocked.example.com", 1, "203.0.113.5", 60, NULL },
+	{ "time.android.com", 1, "216.239.35.0", 600, NULL },
+	{ "v6.example.com", 28, "2001:db8::1", 300, NULL },
+};
+static int srv_fd = -1;
+static uint16_t srv_port;
+static int srv_queries;
+
+static size_t put_name(uint8_t *b, const char *n)
+{
+	size_t o = 0;
+	while (*n) {
+		const char *d = strchr(n, '.');
+		size_t l = d ? (size_t)(d - n) : strlen(n);
+		b[o++] = (uint8_t)l;
+		memcpy(b + o, n, l);
+		o += l;
+		n += l + (d ? 1 : 0);
+	}
+	b[o++] = 0;
+	return o;
+}
+
+static void srv_serve(void)
+{
+	uint8_t q[600], r[1200];
+	struct sockaddr_in from;
+	socklen_t fl = sizeof from;
+	ssize_t n = recvfrom(srv_fd, q, sizeof q, 0, (void *)&from, &fl);
+	if (n < 17)
+		return;
+	srv_queries++;
+	char name[256];
+	size_t off = 12, k = 0;
+	while (q[off]) {
+		if (k)
+			name[k++] = '.';
+		memcpy(name + k, q + off + 1, q[off]);
+		k += q[off];
+		off += 1u + q[off];
+	}
+	name[k] = 0;
+	size_t qend = off + 5;
+	uint16_t qtype = (uint16_t)((q[off + 1] << 8) | q[off + 2]);
+	if (!strcmp(name, "silent.example.com"))
+		return;
+	memcpy(r, q, qend);
+	r[2] = 0x81;
+	r[3] = 0x80;
+	r[6] = r[7] = r[8] = r[9] = r[10] = r[11] = 0;
+	size_t o = qend;
+	int an = 0;
+	for (size_t i = 0; i < sizeof zone / sizeof zone[0]; i++) {
+		const zrec *z = &zone[i];
+		if (strcasecmp(z->name, name) || (z->type != qtype && !z->cname))
+			continue;
+		uint16_t owner_ptr = 0xc00c;
+		if (z->cname) {
+			r[o++] = 0xc0; r[o++] = 0x0c;
+			r[o++] = 0; r[o++] = 5; r[o++] = 0; r[o++] = 1;
+			r[o++] = 0; r[o++] = 0; r[o++] = 0x0e; r[o++] = 0x10;
+			size_t lenpos = o;
+			o += 2;
+			size_t start = o;
+			o += put_name(r + o, z->cname);
+			r[lenpos] = (uint8_t)((o - start) >> 8);
+			r[lenpos + 1] = (uint8_t)(o - start);
+			owner_ptr = (uint16_t)(0xc000 | start);
+			an++;
+			if (z->type != qtype)
+				break;
+		}
+		r[o++] = (uint8_t)(owner_ptr >> 8);
+		r[o++] = (uint8_t)owner_ptr;
+		r[o++] = 0; r[o++] = (uint8_t)z->type; r[o++] = 0; r[o++] = 1;
+		r[o++] = (uint8_t)(z->ttl >> 24); r[o++] = (uint8_t)(z->ttl >> 16);
+		r[o++] = (uint8_t)(z->ttl >> 8); r[o++] = (uint8_t)z->ttl;
+		if (z->type == 1) {
+			r[o++] = 0; r[o++] = 4;
+			inet_pton(AF_INET, z->data, r + o);
+			o += 4;
+		} else {
+			r[o++] = 0; r[o++] = 16;
+			inet_pton(AF_INET6, z->data, r + o);
+			o += 16;
+		}
+		an++;
+	}
+	if (!an)
+		r[3] = 0x83; /* NXDOMAIN */
+	r[7] = (uint8_t)an;
+	sendto(srv_fd, r, o, 0, (void *)&from, fl);
+}
+
+/* ---------------- uid attribution hook ---------------- */
+static struct { uint16_t port; uint32_t uid; } portmap[64];
+static int n_portmap;
+static uint32_t test_uid_of_port(uint16_t p)
+{
+	for (int i = 0; i < n_portmap; i++)
+		if (portmap[i].port == p)
+			return portmap[i].uid;
+	return NG_UID_NONE;
+}
+static void map_port(uint16_t p, uint32_t uid)
+{
+	portmap[n_portmap % 64].port = p;
+	portmap[n_portmap % 64].uid = uid;
+	n_portmap++;
+}
+
+/* ---------------- loop driver ---------------- */
+static uint16_t gate_port;
+
+static void pump_once(int extra_fd, int timeout_ms)
+{
+	struct pollfd pf[6];
+	int n = 0;
+	int fds[5] = { dns_gate_fd4(), dns_gate_tcp_fd(), dns_upstream_fd(0), srv_fd, extra_fd };
+	for (int i = 0; i < 5; i++)
+		if (fds[i] >= 0) {
+			pf[n].fd = fds[i];
+			pf[n].events = POLLIN;
+			pf[n].revents = 0;
+			n++;
+		}
+	poll(pf, (nfds_t)n, timeout_ms);
+	for (int i = 0; i < n; i++) {
+		if (!(pf[i].revents & POLLIN))
+			continue;
+		int fd = pf[i].fd;
+		if (fd == dns_gate_fd4())
+			dns_gate_handle_udp(fd, 4);
+		else if (fd == dns_gate_tcp_fd())
+			dns_gate_handle_tcp(fd);
+		else if (fd == dns_upstream_fd(0))
+			dns_upstream_readable(0);
+		else if (fd == srv_fd)
+			srv_serve();
+	}
+	dns_tick();
+}
+
+static size_t build_query(uint8_t *q, const char *name, uint16_t qtype, uint16_t id)
+{
+	memset(q, 0, 12);
+	q[0] = (uint8_t)(id >> 8);
+	q[1] = (uint8_t)id;
+	q[2] = 0x01;
+	q[5] = 1;
+	size_t o = 12 + put_name(q + 12, name);
+	q[o++] = 0; q[o++] = (uint8_t)qtype; q[o++] = 0; q[o++] = 1;
+	return o;
+}
+
+typedef struct { int got; uint8_t rcode; int an; uint8_t buf[1500]; size_t len; } reply;
+
+/* send a UDP query as `uid`; pump until the reply or wait_ms */
+static int cli_open(uint32_t uid)
+{
+	int c = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET };
+	inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+	bind(c, (void *)&a, sizeof a);
+	socklen_t al = sizeof a;
+	getsockname(c, (void *)&a, &al);
+	map_port(ntohs(a.sin_port), uid);
+	return c;
+}
+
+static void cli_send(int c, const char *name, uint16_t qtype)
+{
+	uint8_t q[300];
+	size_t ql = build_query(q, name, qtype, 0x1234);
+	struct sockaddr_in g = { .sin_family = AF_INET, .sin_port = htons(gate_port) };
+	inet_pton(AF_INET, "127.0.0.1", &g.sin_addr);
+	sendto(c, q, ql, 0, (void *)&g, sizeof g);
+}
+
+static reply cli_wait(int c, int wait_ms)
+{
+	reply r;
+	memset(&r, 0, sizeof r);
+	long long until = now_ms() + wait_ms;
+	while (now_ms() < until) {
+		pump_once(c, 20);
+		struct pollfd pf = { .fd = c, .events = POLLIN };
+		if (poll(&pf, 1, 0) > 0) {
+			ssize_t n = recv(c, r.buf, sizeof r.buf, 0);
+			if (n >= 12) {
+				r.got = 1;
+				r.len = (size_t)n;
+				r.rcode = r.buf[3] & 0x0f;
+				r.an = (r.buf[6] << 8) | r.buf[7];
+				CHECK(r.buf[0] == 0x12 && r.buf[1] == 0x34, "reply id preserved");
+			}
+			break;
+		}
+	}
+	return r;
+}
+
+static reply query(uint32_t uid, const char *name, uint16_t qtype, int wait_ms)
+{
+	int c = cli_open(uid);
+	cli_send(c, name, qtype);
+	reply r = cli_wait(c, wait_ms);
+	close(c);
+	return r;
+}
+
+/* ---------------- map helpers ---------------- */
+static struct ng_verdict *row4(uint32_t uid, const char *ip)
+{
+	struct ng_key4 k = { .uid = uid };
+	inet_pton(AF_INET, ip, &k.daddr);
+	return fake_bp_ptr("pol4", &k);
+}
+
+static struct ng_verdict *row6(uint32_t uid, const char *ip)
+{
+	struct ng_key6 k = { .uid = uid };
+	inet_pton(AF_INET6, ip, k.daddr);
+	return fake_bp_ptr("pol6", &k);
+}
+
+static long long ttl_left_s(const struct ng_verdict *v)
+{
+	return v->expires_ns ? ((long long)v->expires_ns - now_ns()) / 1000000000LL : -1;
+}
+
+/* ---------------- API helpers ---------------- */
+static char *api(const char *method, const char *body, const char *dump)
+{
+	sbuf o;
+	sb_init(&o);
+	api_route(method, body ? body : "", body ? strlen(body) : 0, &o);
+	if (dump) {
+		char p[512];
+		snprintf(p, sizeof p, "%s/api_%s.json", OUTDIR, dump);
+		FILE *f = fopen(p, "w");
+		if (f) {
+			fputs(o.b ? o.b : "", f);
+			fclose(f);
+		}
+	}
+	return o.b ? o.b : strdup("");
+}
+
+static long jnum_of(const char *js, const char *key)
+{
+	char pat[64];
+	snprintf(pat, sizeof pat, "\"%s\":", key);
+	const char *p = strstr(js, pat);
+	return p ? atol(p + strlen(pat)) : -999;
+}
+
+/* ---------------- fake iptables ---------------- */
+static int fw_reject_xt;
+static char last_blob4[16384];
+static int fake_sh(const char *cmd, const char *input, char *out, size_t on)
+{
+	if (out && on)
+		out[0] = 0;
+	if (strstr(cmd, "-S OUTPUT")) {
+		snprintf(out, on, "-A OUTPUT -j DD\n");
+		return 0;
+	}
+	if (input && strstr(cmd, "iptables-restore")) {
+		if (!strstr(cmd, "--noflush"))
+			return 99; /* would wipe netd's chains */
+		if (fw_reject_xt && strstr(input, "-m bpf")) {
+			snprintf(out, on, "iptables-restore: line 9 failed");
+			return 1;
+		}
+		if (!strncmp(cmd, "iptables", 8))
+			snprintf(last_blob4, sizeof last_blob4, "%s", input);
+		return 0;
+	}
+	return 0;
+}
+
+/* ---------------- tests ---------------- */
+static uint32_t host_rule_id(const char *pkg, const char *pat)
+{
+	app_rule *a = pol_app_find(pkg);
+	for (int h = 0; a && h < a->nhosts; h++)
+		if (!strcmp(a->hosts[h].pattern, pat))
+			return a->hosts[h].rule_id;
+	return 0;
+}
+
+static void write_str(const char *path, const char *s)
+{
+	FILE *f = fopen(path, "w");
+	fputs(s, f);
+	fclose(f);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1)
+		OUTDIR = argv[1];
+	ng_quiet = getenv("NG_VERBOSE") ? 0 : 1;
+	dns_uid_of_port = test_uid_of_port;
+	fw_sh = fake_sh;
+
+	char pol_path[512], hist_path[512];
+	snprintf(pol_path, sizeof pol_path, "%s/policy.json", OUTDIR);
+	snprintf(hist_path, sizeof hist_path, "%s/history.tsv", OUTDIR);
+	g_d.policy_path = pol_path;
+	g_d.no_radio = 1;
+	g_d.start_ms = now_ms();
+
+	/* upstream */
+	srv_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in sa = { .sin_family = AF_INET };
+	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	bind(srv_fd, (void *)&sa, sizeof sa);
+	socklen_t sl = sizeof sa;
+	getsockname(srv_fd, (void *)&sa, &sl);
+	srv_port = ntohs(sa.sin_port);
+
+	char polj[4096];
+	snprintf(polj, sizeof polj,
+	  "{\"mode\":\"enforce\",\"default\":\"deny\",\"prompt_timeout_ms\":5000,"
+	  "\"dns_open_default\":true,\"learn_floor_s\":0,\"cache_ttl_floor\":30,"
+	  "\"upstream_dns\":[\"127.0.0.1:%u\"],"
+	  "\"apps\":["
+	  " {\"pkg\":\"com.test.allowed\",\"hosts\":[{\"host\":\"example.com\",\"action\":\"allow\",\"rule_id\":7}]},"
+	  " {\"pkg\":\"com.test.killed\",\"action\":\"kill\"},"
+	  " {\"pkg\":\"com.test.denyhost\",\"hosts\":[{\"host\":\"=ads.example.com\",\"action\":\"deny\"},"
+	  "   {\"host\":\"*.Example.COM.\",\"action\":\"allow\"}]},"
+	  " {\"pkg\":\"com.test.ask\",\"action\":\"ask\"},"
+	  " {\"pkg\":\"com.test.full\",\"action\":\"allow\"},"
+	  " {\"pkg\":\"system\",\"hosts\":[{\"host\":\"time.android.com\",\"action\":\"allow\"}]}"
+	  "],\"ip_rules\":[{\"dest\":\"203.0.113.5\",\"pkg\":\"com.test.allowed\",\"action\":\"deny\"}]}",
+	  srv_port);
+	write_str(pol_path, polj);
+
+	printf("[policy load + apply]\n");
+	CHECK(pol_load(pol_path) == 0, "policy loads");
+	CHECK(pol_pkg_count() == 7, "packages.list parsed (%d)", pol_pkg_count());
+	pol_apply_bpf();
+	struct ng_uid_act *ua;
+	uint32_t u = 10103;
+	ua = fake_bp_ptr("uid_action", &u);
+	CHECK(ua && ua->action == NG_ACT_KILL, "killed app -> KILL row");
+	u = 10105;
+	ua = fake_bp_ptr("uid_action", &u);
+	CHECK(ua && ua->action == NG_ACT_DENY, "ask app -> DENY at packet level");
+	u = 10106;
+	ua = fake_bp_ptr("uid_action", &u);
+	CHECK(ua && ua->action == NG_ACT_ALLOW, "allowed app -> ALLOW row");
+	u = 10101;
+	CHECK(!fake_bp_ptr("uid_action", &u), "no row for app following default");
+	struct ng_verdict *v = row4(NG_UID_ANY, "127.0.0.1");
+	CHECK(v && v->dport == 53 && v->action == NG_ACT_ALLOW, "upstream row is port-53 only");
+	v = row4(10101, "203.0.113.5");
+	CHECK(v && v->action == NG_ACT_DENY, "ip deny rule row");
+	CHECK(host_rule_id("com.test.allowed", "example.com") == 7, "stored rule id kept");
+	CHECK(host_rule_id("com.test.denyhost", "example.com") != 0, "host pattern normalized");
+	uint32_t z = 0;
+	struct ng_flags *fl = fake_bp_ptr("flags", &z);
+	CHECK(fl && fl->mode == NG_MODE_ENFORCE && !fl->default_allow && !fl->sys_allow,
+	      "flags written");
+
+	/* the gate binds a fixed port; pick a free one */
+	{
+		int probe = socket(AF_INET, SOCK_DGRAM, 0);
+		struct sockaddr_in pa = { .sin_family = AF_INET };
+		inet_pton(AF_INET, "127.0.0.1", &pa.sin_addr);
+		bind(probe, (void *)&pa, sizeof pa);
+		socklen_t pl = sizeof pa;
+		getsockname(probe, (void *)&pa, &pl);
+		gate_port = ntohs(pa.sin_port);
+		close(probe);
+	}
+	CHECK(dns_gate_start("127.0.0.1", gate_port) == 0, "gate up on %u: %s",
+	      gate_port, dns_last_error());
+	CHECK(fake_bp_count("exempt") == 1, "upstream socket cookie exempted");
+
+	printf("[learn on allow rule]\n");
+	reply r = query(10101, "api.example.com", 1, 2000);
+	CHECK(r.got && r.rcode == 0 && r.an == 2, "answer via CNAME (rcode %u an %d)", r.rcode, r.an);
+	v = row4(10101, "93.184.216.35");
+	CHECK(v && v->action == NG_ACT_ALLOW && v->rule_id == 7, "learned row, rule 7");
+	CHECK(v && ttl_left_s(v) >= 110 && ttl_left_s(v) <= 121,
+	      "learned TTL from the answer (got %lld)", v ? ttl_left_s(v) : -1);
+	CHECK(!row4(10102, "93.184.216.35"), "not opened for other uids");
+
+	printf("[open: no rule]\n");
+	int sent_before = srv_queries;
+	r = query(10102, "example.com", 1, 2000);
+	CHECK(r.got && r.rcode == 0 && r.an == 1, "answered");
+	CHECK(!row4(10102, "93.184.216.34"), "nothing opened");
+	CHECK(srv_queries == sent_before + 1, "went upstream once");
+
+	printf("[cache hit still learns]\n");
+	sent_before = srv_queries;
+	r = query(10104, "api.example.com", 1, 2000);
+	CHECK(r.got && r.rcode == 0, "answered from cache");
+	CHECK(srv_queries == sent_before, "no upstream query");
+	v = row4(10104, "93.184.216.35");
+	CHECK(v && v->rule_id == host_rule_id("com.test.denyhost", "example.com"),
+	      "learned for the second app under its own rule");
+
+	printf("[deny / kill / bad names]\n");
+	r = query(10104, "ads.example.com", 1, 1000);
+	CHECK(r.got && r.rcode == 5, "exact deny beats suffix allow (rcode %u)", r.rcode);
+	CHECK(!row4(10104, "198.51.100.7"), "nothing learned for denied name");
+	r = query(10103, "example.com", 1, 1000);
+	CHECK(r.got && r.rcode == 5, "killed app refused");
+	r = query(10101, "bad\"name.example.com", 1, 300);
+	CHECK(!r.got, "unsafe name dropped");
+
+	printf("[static ip rule beats learned]\n");
+	r = query(10101, "blocked.example.com", 1, 2000);
+	v = row4(10101, "203.0.113.5");
+	CHECK(r.got && v && v->action == NG_ACT_DENY, "deny row kept");
+
+	printf("[system bucket]\n");
+	r = query(1000, "time.android.com", 1, 2000);
+	v = row4(1000, "216.239.35.0");
+	CHECK(r.got && v && v->action == NG_ACT_ALLOW, "system host rule learned for uid 1000");
+	r = query(1000, "example.com", 1, 2000);
+	CHECK(r.got && r.rcode == 0 && !row4(1000, "93.184.216.34"), "system: open, nothing learned");
+
+	printf("[AAAA]\n");
+	r = query(10101, "v6.example.com", 28, 2000);
+	CHECK(r.got && r.an == 1 && row6(10101, "2001:db8::1"), "pol6 row learned");
+
+	printf("[TCP]\n");
+	{
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in g = { .sin_family = AF_INET, .sin_port = htons(gate_port) };
+		inet_pton(AF_INET, "127.0.0.1", &g.sin_addr);
+		struct sockaddr_in me = { .sin_family = AF_INET };
+		inet_pton(AF_INET, "127.0.0.1", &me.sin_addr);
+		bind(c, (void *)&me, sizeof me);
+		socklen_t ml = sizeof me;
+		getsockname(c, (void *)&me, &ml);
+		map_port(ntohs(me.sin_port), 10106);
+		connect(c, (void *)&g, sizeof g);
+		uint8_t q[300], fr[302];
+		size_t ql = build_query(q, "ads.example.com", 1, 0x1234);
+		fr[0] = (uint8_t)(ql >> 8);
+		fr[1] = (uint8_t)ql;
+		memcpy(fr + 2, q, ql);
+		send(c, fr, ql + 2, 0);
+		uint8_t rb[1500];
+		ssize_t got = 0;
+		long long until = now_ms() + 2000;
+		while (now_ms() < until && got <= 0) {
+			pump_once(c, 20);
+			struct pollfd pf = { .fd = c, .events = POLLIN };
+			if (poll(&pf, 1, 0) > 0)
+				got = recv(c, rb, sizeof rb, 0);
+		}
+		CHECK(got > 14 && ((rb[0] << 8) | rb[1]) == got - 2 && (rb[5] & 0x0f) == 0,
+		      "tcp answer framed (%zd)", got);
+		close(c);
+	}
+
+	printf("[retro-apply on rules.add]\n");
+	char *js = api("rules.add",
+	               "{\"pkg\":\"com.test.other\",\"host\":\"example.com\",\"action\":\"allow\"}",
+	               "rules_add");
+	long rid = jnum_of(js, "rule_id");
+	long applied = jnum_of(js, "applied");
+	CHECK(strstr(js, "\"ok\":true") && rid > 7, "rule added (%s)", js);
+	CHECK(applied >= 2, "applied to known addresses (%ld)", applied);
+	CHECK(row4(10102, "93.184.216.34") && row4(10102, "93.184.216.35"),
+	      "both example.com and api.example.com addresses open");
+	free(js);
+	char body[256];
+	snprintf(body, sizeof body, "{\"rule_id\":%ld,\"enabled\":false}", rid);
+	free(api("rules.set", body, NULL));
+	CHECK(!row4(10102, "93.184.216.34"), "disabled rule revokes rows");
+	snprintf(body, sizeof body, "{\"rule_id\":%ld,\"enabled\":true}", rid);
+	free(api("rules.set", body, NULL));
+	CHECK(row4(10102, "93.184.216.34") != NULL, "re-enabled rule restores rows");
+	js = api("rules.add",
+	         "{\"pkg\":\"com.test.other\",\"host\":\"EXAMPLE.com\",\"action\":\"allow\"}", NULL);
+	CHECK(jnum_of(js, "rule_id") == rid, "duplicate rule updates in place");
+	free(js);
+	snprintf(body, sizeof body, "{\"rule_id\":%ld}", rid);
+	free(api("rules.del", body, NULL));
+	CHECK(!row4(10102, "93.184.216.34") && !row4(10102, "93.184.216.35"),
+	      "deleted rule revokes rows");
+
+	printf("[retro respects more specific rules]\n");
+	{
+		/* ads.example.com sits in the shared cache (TCP query above) */
+		js = api("rules.add", "{\"pkg\":\"com.test.other\",\"host\":\"=ads.example.com\","
+		                      "\"action\":\"deny\"}", NULL);
+		long rdeny = jnum_of(js, "rule_id");
+		CHECK(rdeny > 0 && jnum_of(js, "applied") == 0, "deny rule opens nothing (%s)", js);
+		free(js);
+		js = api("rules.add", "{\"pkg\":\"com.test.other\",\"host\":\"example.com\","
+		                      "\"action\":\"allow\"}", NULL);
+		long rallow = jnum_of(js, "rule_id");
+		free(js);
+		CHECK(row4(10102, "93.184.216.34") != NULL, "allowed name opened");
+		CHECK(!row4(10102, "198.51.100.7"), "exact deny keeps its address shut");
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", rallow);
+		free(api("rules.del", body, NULL));
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", rdeny);
+		free(api("rules.del", body, NULL));
+	}
+
+	printf("[retro for the system bucket]\n");
+	{
+		/* uid 1000 resolved example.com earlier (open, not learned) */
+		CHECK(!row4(1000, "93.184.216.34"), "not open before the rule");
+		js = api("rules.add", "{\"pkg\":\"system\",\"host\":\"=example.com\","
+		                      "\"action\":\"allow\"}", NULL);
+		long rs = jnum_of(js, "rule_id");
+		CHECK(jnum_of(js, "applied") >= 1, "bucket rule retro-applied (%s)", js);
+		free(js);
+		v = row4(1000, "93.184.216.34");
+		CHECK(v && v->action == NG_ACT_ALLOW && v->rule_id == (uint32_t)rs,
+		      "opened for the uid that resolved it");
+		struct ng_verdict *a1 = row4(10101, "93.184.216.34");
+		CHECK(!row4(10102, "93.184.216.34") && (!a1 || a1->rule_id != (uint32_t)rs),
+		      "app uids untouched by the bucket rule");
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", rs);
+		free(api("rules.del", body, NULL));
+		CHECK(!row4(1000, "93.184.216.34"), "bucket rule removal revokes");
+	}
+
+	js = api("rules.add", "{\"pkg\":\"system\",\"dest\":\"192.0.2.1\",\"action\":\"allow\"}", NULL);
+	CHECK(strstr(js, "need a uid") != NULL, "system address rule rejected (%s)", js);
+	free(js);
+
+	printf("[ask prompt]\n");
+	{
+		int c = cli_open(10105);
+		cli_send(c, "example.com", 1);
+		reply none = cli_wait(c, 300);
+		CHECK(!none.got, "held while asking");
+		js = api("prompts", NULL, "prompts");
+		long pid = jnum_of(js, "id");
+		CHECK(pid > 0 && strstr(js, "com.test.ask"), "prompt listed (%s)", js);
+		free(js);
+		snprintf(body, sizeof body,
+		         "{\"id\":%ld,\"decision\":\"allow\",\"remember\":\"host\"}", pid);
+		js = api("prompts.answer", body, "prompt_answer");
+		CHECK(strstr(js, "\"ok\":true"), "answered (%s)", js);
+		free(js);
+		r = cli_wait(c, 2000);
+		CHECK(r.got && r.rcode == 0, "held query answered after allow");
+		CHECK(row4(10105, "93.184.216.34") != NULL, "learned under the new rule");
+		CHECK(host_rule_id("com.test.ask", "=example.com") != 0, "exact host rule saved");
+		close(c);
+	}
+	{
+		int c = cli_open(10105);
+		cli_send(c, "ads.example.com", 1);
+		cli_wait(c, 200);
+		js = api("prompts", NULL, NULL);
+		long pid = jnum_of(js, "id");
+		free(js);
+		snprintf(body, sizeof body,
+		         "{\"id\":%ld,\"decision\":\"deny\",\"remember\":\"once\"}", pid);
+		free(api("prompts.answer", body, NULL));
+		r = cli_wait(c, 1000);
+		CHECK(r.got && r.rcode == 5, "deny once -> REFUSED");
+		CHECK(host_rule_id("com.test.ask", "=ads.example.com") == 0, "no rule for once");
+		close(c);
+	}
+
+	printf("[monitor mode]\n");
+	free(api("mode", "{\"mode\":\"monitor\"}", NULL));
+	r = query(10103, "example.com", 1, 1000);
+	CHECK(r.got && r.rcode == 0, "monitor: killed app still resolves");
+	free(api("mode", "{\"mode\":\"enforce\"}", NULL));
+	fl = fake_bp_ptr("flags", &z);
+	CHECK(fl && fl->mode == NG_MODE_ENFORCE, "back to enforce");
+
+	printf("[upstream timeout]\n");
+	r = query(10106, "silent.example.com", 1, 7000);
+	CHECK(r.got && r.rcode == 2, "SERVFAIL after retries (got=%d rcode=%u)", r.got, r.rcode);
+
+	printf("[hits and one-shot budgets]\n");
+	{
+		uint32_t id7 = 7;
+		uint64_t h = 3;
+		bp_update("rhits", &id7, &h);
+		bp_harvest_hits();
+		host_rule *hr = pol_find_host(7, NULL);
+		CHECK(hr && hr->hits == 3, "hits harvested (%u)", hr ? hr->hits : 0);
+		free(api("rules.set", "{\"rule_id\":7,\"once_hits\":2}", NULL));
+		h = 6;
+		bp_update("rhits", &id7, &h);
+		bp_harvest_hits();
+		CHECK(hr && !hr->enabled, "budget exhausted -> disabled");
+		CHECK(pol_take_dirty(), "plane marked dirty");
+		pol_apply_bpf();
+		CHECK(!row4(10101, "93.184.216.35"), "rows of the disabled rule revoked");
+		free(api("rules.set", "{\"rule_id\":7,\"enabled\":true,\"once_hits\":0}", NULL));
+		CHECK(row4(10101, "93.184.216.35") != NULL, "restored");
+	}
+
+	printf("[temporary rules expire]\n");
+	{
+		char b2[256];
+		snprintf(b2, sizeof b2,
+		         "{\"pkg\":\"com.test.other\",\"dest\":\"192.0.2.9\",\"action\":\"allow\","
+		         "\"expires_ms\":%lld}", now_ms() + 50);
+		free(api("rules.add", b2, NULL));
+		CHECK(row4(10102, "192.0.2.9") != NULL, "temp ip rule installed");
+		usleep(100000);
+		pol_sweep();
+		CHECK(!row4(10102, "192.0.2.9"), "swept after expiry");
+	}
+
+	printf("[API views]\n");
+	free(api("status", NULL, "status"));
+	free(api("rules", NULL, "rules"));
+	free(api("packages", NULL, "packages"));
+	free(api("monitor", "{\"limit\":50}", "monitor"));
+	free(api("monitor", "since=0&limit=5", "monitor_legacy"));
+	free(api("monitor.agg", "{}", "monitor_agg"));
+	free(api("stats", NULL, "stats"));
+	free(api("learned", "{\"pkg\":\"com.test.allowed\"}", "learned"));
+	js = api("apps.list", "{\"q\":\"test\"}", "apps_list");
+	CHECK(strstr(js, "\"pkg\":\"com.test.killed\"") && strstr(js, "\"mode\":\"kill\""),
+	      "apps.list shows modes");
+	free(js);
+	js = api("apps.list", "{}", "apps_list_all");
+	CHECK(strstr(js, "\"pkg\":\"uid:1000\"") && strstr(js, "\"pkg\":\"system\""),
+	      "apps.list has uid-only entries and the system bucket");
+	free(js);
+	js = api("app.get", "{\"pkg\":\"com.test.allowed\"}", "app_get");
+	CHECK(strstr(js, "\"dest\":\"api.example.com\"") &&
+	      strstr(js, "\"cover\":{\"by\":\"host\",\"rule_id\":7"),
+	      "app.get: history with covering rule");
+	CHECK(strstr(js, "\"ip\":\"93.184.216.35\""), "app.get: learned rows");
+	free(js);
+	js = api("app.get", "{\"uid\":1000}", "app_get_uid");
+	CHECK(strstr(js, "\"pkg\":\"uid:1000\""), "app.get by uid");
+	free(js);
+	js = api("app.get", "{\"pkg\":\"system\"}", "app_get_system");
+	CHECK(strstr(js, "\"uid\":-1") && strstr(js, "\"dest\":\"time.android.com\",\"uid\":1000"),
+	      "system bucket aggregates privileged uids");
+	CHECK(strstr(js, "\"ip\":\"216.239.35.0\"") && !strstr(js, "\"uid\":10101"),
+	      "system bucket: own learned rows only");
+	free(js);
+	js = api("apps.list", "{\"q\":\"com.test.shared\"}", NULL);
+	CHECK(strstr(js, "\"uid\":10101") && strstr(js, "\"shared\":1"), "shared uid reported (%s)", js);
+	free(js);
+	js = api("apps.list", "{\"q\":\"system\"}", NULL);
+	CHECK(strstr(js, "\"pkg\":\"system\"") && strstr(js, "\"last_ms\":"),
+	      "system row carries totals (%s)", js);
+	free(js);
+	js = api("monitor", "{\"pkg\":\"system\",\"limit\":100}", NULL);
+	CHECK(strstr(js, "\"uid\":1000") && !strstr(js, "\"uid\":101"),
+	      "monitor filter by the system bucket");
+	free(js);
+	js = api("app.mode", "{\"pkg\":\"com.test.other\",\"mode\":\"allow\"}", NULL);
+	u = 10102;
+	ua = fake_bp_ptr("uid_action", &u);
+	CHECK(ua && ua->action == NG_ACT_ALLOW, "app.mode allow");
+	free(js);
+	free(api("app.mode", "{\"pkg\":\"com.test.other\",\"mode\":\"default\"}", NULL));
+	js = api("app.mode", "{\"pkg\":\"system\",\"mode\":\"kill\"}", NULL);
+	CHECK(strstr(js, "mode allow or deny") != NULL, "system bucket: kill refused (%s)", js);
+	free(js);
+	CHECK(!fake_bp_ptr("uid_action", &u), "app.mode default removes the row");
+	printf("[apply has no gap]\n");
+	{
+		size_t rows = fake_bp_count("pol4");
+		long d0 = fake_bp_deletes("pol4");
+		free(api("app.mode", "{\"pkg\":\"com.test.other\",\"mode\":\"deny\"}", NULL));
+		CHECK(fake_bp_deletes("pol4") == d0 && fake_bp_count("pol4") == rows,
+		      "an unrelated edit deletes no pol4 row (%ld deletes)", fake_bp_deletes("pol4") - d0);
+		d0 = fake_bp_deletes("uid_action");
+		free(api("app.mode", "{\"pkg\":\"com.test.other\",\"mode\":\"default\"}", NULL));
+		CHECK(fake_bp_deletes("uid_action") == d0 + 1, "only the dropped mode row is deleted");
+		u = 10103;
+		ua = fake_bp_ptr("uid_action", &u);
+		CHECK(ua && ua->action == NG_ACT_KILL, "other rows intact");
+	}
+	js = api("nope", NULL, NULL);
+	CHECK(strstr(js, "unknown method") != NULL, "unknown method");
+	free(js);
+
+	printf("[persistence]\n");
+	hist_save(hist_path);
+	int rows = hist_count();
+	hist_clear(NG_UID_NONE);
+	CHECK(hist_count() == 0, "cleared");
+	hist_load(hist_path);
+	CHECK(hist_count() == rows && rows > 5, "history round trip (%d)", rows);
+	pol_save(pol_path);
+	CHECK(pol_load(pol_path) == 0 && host_rule_id("com.test.allowed", "example.com") == 7,
+	      "policy round trip keeps ids");
+	js = api("hist.clear", "{\"pkg\":\"system\"}", NULL);
+	CHECK(strstr(js, "\"ok\":true") && hist_count() < rows && hist_count() > 0,
+	      "hist.clear system drops only privileged uids (%d of %d)", hist_count(), rows);
+	free(js);
+	js = api("app.get", "{\"pkg\":\"system\"}", NULL);
+	CHECK(strstr(js, "\"dests\":[]"), "system history empty");
+	free(js);
+	js = api("app.get", "{\"pkg\":\"com.test.allowed\"}", NULL);
+	CHECK(strstr(js, "\"dest\":\"api.example.com\""), "app history kept");
+	free(js);
+
+	printf("[ipv6 literals]\n");
+	{
+		uint8_t a6[16], w6[16];
+		const char *ok6[] = { "2001:db8::1", "2001:db8:1::", "::1", "fe80::", "[2001:db8::5]",
+		                      "2001:db8:0:0:0:0:0:7", "::ffff:192.0.2.1" };
+		for (size_t i = 0; i < sizeof ok6 / sizeof ok6[0]; i++) {
+			const char *t = ok6[i];
+			char plain[64];
+			snprintf(plain, sizeof plain, "%s", t[0] == '[' ? t + 1 : t);
+			char *br = strchr(plain, ']');
+			if (br)
+				*br = 0;
+			inet_pton(AF_INET6, plain, w6);
+			CHECK(!str2ip6(t, a6) && !memcmp(a6, w6, 16), "str2ip6 %s", t);
+		}
+		CHECK(str2ip6("2001:db8::1::2", a6) < 0 && str2ip6("1.2.3.4", a6) < 0 &&
+		      str2ip6("", a6) < 0, "str2ip6 rejects bad literals");
+	}
+
+	printf("[subnet rules]\n");
+	{
+		js = api("rules.add", "{\"pkg\":\"com.test.allowed\",\"dest\":\"198.51.100.77/24\","
+		                      "\"action\":\"allow\"}", NULL);
+		long cid = jnum_of(js, "rule_id");
+		CHECK(strstr(js, "\"ok\":true") && cid > 0, "subnet rule added (%s)", js);
+		free(js);
+		struct ng_lpm4 c = { .prefixlen = 32 + 24, .uid = 10101 };
+		inet_pton(AF_INET, "198.51.100.0", c.daddr);
+		struct ng_verdict *cv = fake_bp_ptr("cidr4", &c);
+		CHECK(cv && cv->action == NG_ACT_ALLOW && cv->rule_id == (uint32_t)cid,
+		      "LPM row with the host bits cleared");
+		CHECK(!row4(10101, "198.51.100.77"), "no exact row for a subnet");
+		uint32_t in4, out4;
+		inet_pton(AF_INET, "198.51.100.200", &in4);
+		inet_pton(AF_INET, "198.51.101.1", &out4);
+		ip_rule *cr = pol_ip_cover(10101, 4, &in4);
+		CHECK(cr && cr->rule_id == (uint32_t)cid, "cover: address inside the subnet");
+		CHECK(!pol_ip_cover(10101, 4, &out4) && !pol_ip_cover(10102, 4, &in4),
+		      "cover: outside / other app");
+		js = api("rules.add", "{\"pkg\":\"com.test.allowed\",\"dest\":\"198.51.100.200\","
+		                      "\"action\":\"deny\"}", NULL);
+		long xid = jnum_of(js, "rule_id");
+		free(js);
+		cr = pol_ip_cover(10101, 4, &in4);
+		CHECK(cr && cr->rule_id == (uint32_t)xid, "cover: exact address beats the subnet");
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", xid);
+		free(api("rules.del", body, NULL));
+
+		pol_apply_bpf();
+		char *b4 = fw_build(0, 1, 1);
+		CHECK(!strstr(b4, "198.51.100."), "xt chain: the subnet allow is left to the match");
+		free(b4);
+		b4 = fw_build(0, 1, 0);
+		CHECK(strstr(b4, "-d 198.51.100.77/24") && strstr(b4, "-j ACCEPT"),
+		      "fallback chain keeps the subnet row");
+		free(b4);
+
+		js = api("rules.add", "{\"pkg\":\"com.test.allowed\",\"dest\":\"2001:db8:1::/48\","
+		                      "\"action\":\"allow\"}", NULL);
+		long c6id = jnum_of(js, "rule_id");
+		struct ng_lpm6 c6 = { .prefixlen = 32 + 48, .uid = 10101 };
+		inet_pton(AF_INET6, "2001:db8:1::", c6.daddr);
+		CHECK(fake_bp_ptr("cidr6", &c6) != NULL, "v6 LPM row (%s; %zu rows)", js,
+		      fake_bp_count("cidr6"));
+		free(js);
+
+		snprintf(body, sizeof body, "{\"rule_id\":%ld,\"enabled\":false}", cid);
+		free(api("rules.set", body, NULL));
+		CHECK(!fake_bp_ptr("cidr4", &c), "disabled subnet rule leaves the trie");
+		snprintf(body, sizeof body, "{\"rule_id\":%ld,\"enabled\":true}", cid);
+		free(api("rules.set", body, NULL));
+		CHECK(fake_bp_ptr("cidr4", &c) != NULL, "re-enabled subnet rule is back");
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", cid);
+		free(api("rules.del", body, NULL));
+		snprintf(body, sizeof body, "{\"rule_id\":%ld}", c6id);
+		free(api("rules.del", body, NULL));
+		CHECK(fake_bp_count("cidr4") == 0 && fake_bp_count("cidr6") == 0,
+		      "deleted subnet rules leave no rows");
+	}
+
+	printf("[upstream follows the policy]\n");
+	{
+		int gfd = dns_gate_fd4();
+		char *ex = api("rules", NULL, NULL);
+		char *u0 = strstr(ex, "\"upstream_dns\": [");
+		char *u1 = u0 ? strchr(u0, ']') : NULL;
+		CHECK(u0 && u1, "export carries upstream_dns");
+		if (u0 && u1) {
+			sbuf im;
+			sb_init(&im);
+			sb_printf(&im, "%.*s\"upstream_dns\": [\"127.0.0.1:%u\", \"127.0.0.1:9\"%s",
+			          (int)(u0 - ex), ex, srv_port, u1);
+			js = api("rules.import", im.b, NULL);
+			CHECK(strstr(js, "\"ok\":true"), "import with new upstreams: %s", js);
+			free(js);
+			free(im.b);
+			js = api("status", NULL, NULL);
+			CHECK(strstr(js, "\"upstreams\":2"), "import reopened the upstreams");
+			free(js);
+			CHECK(dns_gate_fd4() == gfd, "gate kept listening");
+			int before = srv_queries;
+			r = query(10102, "api.example.com", 1, 3000);
+			CHECK(r.got && r.rcode == 0 && srv_queries == before + 1,
+			      "cache dropped: answered by the new upstream (%d)", srv_queries - before);
+			CHECK(dns_upstream_sync() == 0, "same list again: sockets untouched");
+
+			js = api("rules.import", ex, NULL);
+			CHECK(strstr(js, "\"ok\":true"), "re-import the original policy");
+			free(js);
+			js = api("status", NULL, NULL);
+			CHECK(strstr(js, "\"upstreams\":1"), "back to one upstream");
+			free(js);
+			r = query(10102, "example.com", 1, 3000);
+			CHECK(r.got && r.rcode == 0, "lookups still answered");
+			js = api("rules.import", "{\"mode\":", NULL);
+			CHECK(strstr(js, "\"ok\":false") && dns_upstream_fd(0) >= 0,
+			      "a failed import keeps the upstreams");
+			free(js);
+		}
+		free(ex);
+	}
+
+	printf("[DD chain]\n");
+	pol_apply_bpf();
+	char *b = fw_build(0, 1, 1);
+	CHECK(strstr(b, "-m bpf --object-pinned " NG_XT4_PIN " -j ACCEPT"), "xt match line");
+	char *kill = strstr(b, "--uid-owner 10103 -j DROP");
+	char *est = strstr(b, "ESTABLISHED");
+	CHECK(kill && est && kill < est, "kill row precedes ESTABLISHED");
+	CHECK(strstr(b, "--uid-owner 10101 -d 203.0.113.5/32 -j DROP"), "deny row");
+	CHECK(strstr(b, "-A DD -j DROP\nCOMMIT"), "enforce tail");
+	free(b);
+	b = fw_build(0, 0, 0);
+	CHECK(!strstr(b, "-m bpf") && strstr(b, "--uid-owner 10106 -j ACCEPT") &&
+	      strstr(b, "-A DD -j RETURN"), "fallback rows + monitor tail");
+	free(b);
+	b = fw_build(1, 1, 1);
+	CHECK(strstr(b, NG_XT6_PIN) && strstr(b, "-p 58 -j ACCEPT"), "v6 chain");
+	free(b);
+	CHECK(fw_rebuild(1) == 0 && strstr(last_blob4, "-m bpf"), "rebuild uses xt");
+	fw_reject_xt = 1;
+	CHECK(fw_rebuild(1) == 0 && !strstr(last_blob4, "-m bpf"), "xt rejected -> fallback");
+	js = api("status", NULL, NULL);
+	CHECK(strstr(js, "\"xt_bpf\":false"), "status reports fallback");
+	free(js);
+
+	dns_gate_stop();
+	printf("%d checks, %d failed\n", checks, fails);
+	return fails ? 1 : 0;
+}

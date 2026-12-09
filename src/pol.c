@@ -1,5 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0
- * pol.c — policy store: load/apply/match/save + pkg<->uid resolution.
+ * pol.c — policy store: load/save/match/CRUD + pkg<->uid resolution.
+ *
+ * Model (what the WebUI shows as "app mode" + "destination list"):
+ *   app_rule  one per package (or "uid:<N>" pseudo-package, or the
+ *             "system" bucket = every uid < 10000). Its mode (def) is
+ *             explicit (has_def) or follows the global default.
+ *   host_rule domain pattern for that app: "example.com" = the name and
+ *             every subdomain, "=host.example.com" = exactly that name.
+ *             An allow rule opens, for that app only, the IPs the DNS gate
+ *             hands out for matching names (plane.c "learned" entries).
+ *   ip_rule   literal destination (IP or CIDR) for a uid/pkg or anyone.
+ * Rule ids are stable across restarts (stored in policy.json).
  */
 #include "ng.h"
 
@@ -7,171 +18,252 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <limits.h>
 #include <errno.h>
 
 policy_t g_pol;
 
-static const char *act2s(enum rule_action a)
+const char *pol_act_name(enum rule_action a)
 {
 	switch (a) {
 	case ACT_ALLOW: return "allow";
 	case ACT_ASK:   return "ask";
+	case ACT_KILL:  return "kill";
 	default:        return "deny";
 	}
 }
 
+int pol_parse_act(const char *s, enum rule_action *out)
+{
+	if (!s)
+		return -1;
+	if (!strcmp(s, "allow")) *out = ACT_ALLOW;
+	else if (!strcmp(s, "deny") || !strcmp(s, "block")) *out = ACT_DENY;
+	else if (!strcmp(s, "ask")) *out = ACT_ASK;
+	else if (!strcmp(s, "kill")) *out = ACT_KILL;
+	else return -1;
+	return 0;
+}
+
 static enum rule_action s2act(const char *s)
 {
-	if (!s) return ACT_DENY;
-	if (!strcmp(s, "allow")) return ACT_ALLOW;
-	if (!strcmp(s, "ask"))   return ACT_ASK;
-	return ACT_DENY;
+	enum rule_action a = ACT_DENY;
+	pol_parse_act(s, &a);
+	return a;
 }
 
 /* ---------- pkg resolution ---------- */
+static struct { char pkg[128]; uint32_t uid; } pkgmap[NG_MAX_PKGS];
+static int n_pkgmap;
+
 uint32_t pol_uid_of(const char *pkg)
 {
-	for (int i = 0; i < g_pol.n_pkgmap; i++)
-		if (!strcmp(g_pol.pkgmap[i].pkg, pkg))
-			return g_pol.pkgmap[i].uid;
-	return 0xffffffffu;
+	if (!pkg || !pkg[0])
+		return NG_UID_NONE;
+	if (!strncmp(pkg, "uid:", 4) && isdigit((unsigned char)pkg[4]))
+		return (uint32_t)strtoul(pkg + 4, NULL, 10);
+	for (int i = 0; i < n_pkgmap; i++)
+		if (!strcmp(pkgmap[i].pkg, pkg))
+			return pkgmap[i].uid;
+	return NG_UID_NONE;
 }
 
 const char *pol_pkg_of_uid(uint32_t uid)
 {
-	for (int i = 0; i < g_pol.n_pkgmap; i++)
-		if (g_pol.pkgmap[i].uid == uid)
-			return g_pol.pkgmap[i].pkg;
+	for (int i = 0; i < n_pkgmap; i++)
+		if (pkgmap[i].uid == uid)
+			return pkgmap[i].pkg;
 	return NULL;
 }
 
-static void pkgmap_set(const char *pkg, uint32_t uid)
+int pol_pkg_count(void) { return n_pkgmap; }
+
+/* packages installed under this uid (sharedUserId): the kernel sees them
+ * as one app, so their rules and modes act on all of them */
+int pol_uid_pkg_count(uint32_t uid)
 {
-	for (int i = 0; i < g_pol.n_pkgmap; i++) {
-		if (!strcmp(g_pol.pkgmap[i].pkg, pkg)) {
-			g_pol.pkgmap[i].uid = uid;
-			return;
-		}
-	}
-	if (g_pol.n_pkgmap >= (int)(sizeof g_pol.pkgmap / sizeof g_pol.pkgmap[0]))
-		return;
-	snprintf(g_pol.pkgmap[g_pol.n_pkgmap].pkg,
-	         sizeof g_pol.pkgmap[0].pkg, "%s", pkg);
-	g_pol.pkgmap[g_pol.n_pkgmap].uid = uid;
-	g_pol.n_pkgmap++;
+	int n = 0;
+	for (int i = 0; i < n_pkgmap; i++)
+		n += pkgmap[i].uid == uid;
+	return n;
 }
 
-typedef struct { int n; } pkgctx;
-static void pkg_line(char *line, void *vctx)
+const char *pol_pkg_at(int i, uint32_t *uid)
 {
-	pkgctx *c = vctx;
-	char *p = strstr(line, "uid:");
-	int ulen = 4;
-	if (!p)
-		p = strstr(line, "uid=");
-	if (!p) {
-		p = strstr(line, "userId=");
-		ulen = 7;
-	}
-	if (!p)
-		return;
-	uint32_t uid = strtoul(p + ulen, NULL, 10);
-	char *s2 = strstr(line, "package:");
-	if (!s2)
-		return;
-	s2 += 8;
-	char *e = strcspn(s2, " \r\n") + s2;
-	*e = 0;
-	pkgmap_set(s2, uid);
-	c->n++;
+	if (i < 0 || i >= n_pkgmap)
+		return NULL;
+	if (uid)
+		*uid = pkgmap[i].uid;
+	return pkgmap[i].pkg;
+}
+
+/* canonical display name for a uid: package, else "uid:<N>" */
+void pol_name_of_uid(uint32_t uid, char *out, size_t n)
+{
+	const char *p = pol_pkg_of_uid(uid);
+	if (p)
+		snprintf(out, n, "%s", p);
+	else
+		snprintf(out, n, "uid:%u", uid);
 }
 
 int pol_rescan_pkgs(void)
 {
 	/* /data/system/packages.list: "pkg uid flags gids..." — authoritative
 	 * uid map without binder (cmd package fails from daemon children:
-	 * BR_FAILED_REPLY). Labels come from the apps route via PM fallback. */
+	 * BR_FAILED_REPLY). */
 	char *buf;
 	size_t len;
 	int n = 0;
-	if (read_file("/data/system/packages.list", &buf, &len) == 0) {
-		char *save = buf;
-		for (char *ln = strtok_r(buf, "\n", &save); ln;
-		     ln = strtok_r(NULL, "\n", &save)) {
-			char *sp = strchr(ln, ' ');
-			if (!sp)
-				continue;
-			uint32_t uid = strtoul(sp + 1, NULL, 10);
-			*sp = 0;
-			if (!isdigit(ln[0]))
-				pkgmap_set(ln, uid);
-			*sp = ' ';
-			n++;
-		}
-		free(buf);
+	if (read_file(NG_PACKAGES_LIST, &buf, &len) < 0) {
+		ng_log("rescan: %s unreadable, keeping %d entries",
+		       NG_PACKAGES_LIST, n_pkgmap);
+		return n_pkgmap;
 	}
-	ng_log("rescan: n=%d (packages.list)", n);
+	n_pkgmap = 0;
+	char *save = buf;
+	for (char *ln = strtok_r(buf, "\n", &save); ln;
+	     ln = strtok_r(NULL, "\n", &save)) {
+		char *sp = strchr(ln, ' ');
+		if (!sp || isdigit((unsigned char)ln[0]))
+			continue;
+		*sp = 0;
+		if (n_pkgmap >= NG_MAX_PKGS || strlen(ln) >= sizeof pkgmap[0].pkg)
+			continue;
+		snprintf(pkgmap[n_pkgmap].pkg, sizeof pkgmap[0].pkg, "%s", ln);
+		pkgmap[n_pkgmap].uid = (uint32_t)strtoul(sp + 1, NULL, 10);
+		n_pkgmap++;
+		n++;
+	}
+	free(buf);
+	ng_log("rescan: %d packages", n);
 	return n;
 }
 
-
-
-
-/* app label from packages.xml */
-static void load_labels(void)
+/* ---------- apps ---------- */
+uint32_t pol_app_uid(const app_rule *a)
 {
-	char *buf;
-	if (read_file("/data/system/packages.xml", &buf, NULL) < 0)
-		return;
-	char *p = buf;
-	while ((p = strstr(p, "<package name=\"")) != NULL) {
-		p += strlen("<package name=\"");
-		char pkg[128];
-		char *e = strchr(p, '"');
-		if (!e)
-			break;
-		size_t l = (size_t)(e - p);
-		if (l >= sizeof pkg)
-			l = sizeof pkg - 1;
-		memcpy(pkg, p, l);
-		pkg[l] = 0;
-		/* find label within this package element (until next <package) */
-		char *nxt = strstr(e, "<package name=");
-		char *end = nxt ? nxt : buf + strlen(buf);
-		char *q = NULL;
-		for (char *t = e; t + 20 < end; t++)
-			if (!strncmp(t, "android:label=\"", 15)) { q = t + 15; break; }
-		if (q) {
-			char lab[64];
-			char *qe = strchr(q, '"');
-			if (qe && qe - q < (int)sizeof lab) {
-				memcpy(lab, q, qe - q);
-				lab[qe - q] = 0;
-				for (int i = 0; i < g_pol.n_apps; i++)
-					if (!strcmp(g_pol.apps[i].pkg, pkg)) {
-						snprintf(g_pol.apps[i].label,
-						         sizeof g_pol.apps[i].label,
-						         "%s", lab);
-					}
-			}
-		}
-		if (!nxt)
-			break;
-		p = nxt;
+	if (!strcmp(a->pkg, "system"))
+		return NG_UID_NONE;
+	return pol_uid_of(a->pkg);
+}
+
+app_rule *pol_app_find(const char *pkg)
+{
+	for (int i = 0; i < g_pol.n_apps; i++)
+		if (!strcmp(g_pol.apps[i].pkg, pkg))
+			return &g_pol.apps[i];
+	return NULL;
+}
+
+static app_rule *app_add(const char *pkg)
+{
+	app_rule *a = pol_app_find(pkg);
+	if (a)
+		return a;
+	if (g_pol.n_apps >= NG_MAX_APPS || strlen(pkg) >= sizeof a->pkg)
+		return NULL;
+	a = &g_pol.apps[g_pol.n_apps++];
+	memset(a, 0, sizeof *a);
+	snprintf(a->pkg, sizeof a->pkg, "%s", pkg);
+	a->def = ACT_DENY;
+	return a;
+}
+
+static void app_free(app_rule *a)
+{
+	free(a->hosts);
+	a->hosts = NULL;
+	a->nhosts = a->cap_hosts = 0;
+}
+
+static void app_remove(int i)
+{
+	app_free(&g_pol.apps[i]);
+	g_pol.apps[i] = g_pol.apps[g_pol.n_apps - 1];
+	memset(&g_pol.apps[g_pol.n_apps - 1], 0, sizeof g_pol.apps[0]);
+	g_pol.n_apps--;
+}
+
+static host_rule *host_add(app_rule *a)
+{
+	if (a->nhosts >= NG_MAX_HOSTS_PER_APP)
+		return NULL;
+	if (a->nhosts == a->cap_hosts) {
+		int nc = a->cap_hosts ? a->cap_hosts * 2 : 8;
+		host_rule *nh = realloc(a->hosts, (size_t)nc * sizeof *nh);
+		if (!nh)
+			return NULL;
+		a->hosts = nh;
+		a->cap_hosts = nc;
 	}
-	free(buf);
+	host_rule *hr = &a->hosts[a->nhosts++];
+	memset(hr, 0, sizeof *hr);
+	return hr;
+}
+
+/* Effective mode of a uid: the most restrictive explicit mode among the
+ * app entries mapping to it (shared uids), else the global default. */
+static int act_rank(enum rule_action a)
+{
+	return a == ACT_KILL ? 3 : a == ACT_DENY ? 2 : a == ACT_ASK ? 1 : 0;
+}
+
+enum rule_action pol_app_action(uint32_t uid, int *explicit_out)
+{
+	int found = 0;
+	enum rule_action best = ACT_ALLOW;
+	for (int i = 0; i < g_pol.n_apps; i++) {
+		app_rule *a = &g_pol.apps[i];
+		if (!a->has_def || pol_app_uid(a) != uid)
+			continue;
+		if (!found || act_rank(a->def) > act_rank(best))
+			best = a->def;
+		found = 1;
+	}
+	if (explicit_out)
+		*explicit_out = found;
+	return found ? best : g_pol.app_default;
 }
 
 /* ---------- matching ---------- */
+/* normalize a user-entered domain: lowercase, strip "*." and trailing
+ * dots; "=" prefix (exact) is kept. Returns 0 if usable. */
+int pol_norm_host(const char *in, char *out, size_t n)
+{
+	int exact = 0;
+	while (*in == ' ')
+		in++;
+	if (*in == '=') {
+		exact = 1;
+		in++;
+	}
+	if (!strncmp(in, "*.", 2))
+		in += 2;
+	size_t k = 0;
+	if (exact && k + 1 < n)
+		out[k++] = '=';
+	for (; *in && *in != ' ' && k + 1 < n; in++) {
+		unsigned char c = (unsigned char)*in;
+		if (isupper(c))
+			c = (unsigned char)tolower(c);
+		if (!(isalnum(c) || c == '.' || c == '-' || c == '_'))
+			return -1;
+		out[k++] = (char)c;
+	}
+	while (k > (size_t)exact && out[k - 1] == '.')
+		k--;
+	out[k] = 0;
+	if (k <= (size_t)exact || out[exact] == '.')
+		return -1;
+	return 0;
+}
+
 int host_rule_match(const host_rule *hr, const char *name)
 {
 	size_t nl = strlen(name);
-	if (hr->pattern[0] == '=' && hr->pattern[1]) {
-		const char *ex = hr->pattern + 1;
-		return !strcasecmp(ex, name);
-	}
+	if (hr->pattern[0] == '=')
+		return hr->pattern[1] && !strcasecmp(hr->pattern + 1, name);
 	size_t dl = strlen(hr->pattern);
 	if (!dl)
 		return 0;
@@ -182,32 +274,125 @@ int host_rule_match(const host_rule *hr, const char *name)
 	return 0;
 }
 
+/* Most specific enabled host rule for (uid, name): the uid's own rules
+ * beat the "system" bucket, exact beats suffix, longer suffix beats
+ * shorter, deny beats allow on a tie. */
 int pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
                   uint32_t *rule_id)
 {
-	const char *pkg = pol_pkg_of_uid(uid);
-	/* most specific first: host rules of this app */
+	host_rule *best = NULL;
+	long best_score = -1;
+	long long now = now_ms();
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];
-		int hit;
-		if (!strcmp(a->pkg, "system"))
-			hit = uid < 10000; /* system/global bucket: privileged uids */
-		else
-			hit = pkg && !strcmp(a->pkg, pkg);
-		if (!hit)
-			continue;
+		int bucket;
+		if (!strcmp(a->pkg, "system")) {
+			if (uid >= NG_FIRST_APP_UID)
+				continue;
+			bucket = 1;
+		} else {
+			if (pol_app_uid(a) != uid)
+				continue;
+			bucket = 0;
+		}
 		for (int h = 0; h < a->nhosts; h++) {
 			host_rule *hr = &a->hosts[h];
-			if (!hr->enabled || (hr->expires_ms && hr->expires_ms < now_ms()))
+			if (!hr->enabled || (hr->expires_ms && hr->expires_ms < now))
 				continue;
-			if (host_rule_match(hr, qname)) {
-				*act = hr->action;
-				*rule_id = hr->rule_id;
-				return 1;
+			if (!host_rule_match(hr, qname))
+				continue;
+			long score = (bucket ? 0 : 1000000L) +
+			             (hr->pattern[0] == '=' ? 500000L : 0) +
+			             (long)strlen(hr->pattern) * 2 +
+			             (hr->action != ACT_ALLOW ? 1 : 0);
+			if (score > best_score) {
+				best_score = score;
+				best = hr;
 			}
 		}
 	}
-	return 0;
+	if (!best)
+		return 0;
+	*act = best->action;
+	*rule_id = best->rule_id;
+	return 1;
+}
+
+host_rule *pol_find_host(uint32_t rule_id, app_rule **owner)
+{
+	if (!rule_id)
+		return NULL;
+	for (int i = 0; i < g_pol.n_apps; i++)
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
+			if (g_pol.apps[i].hosts[h].rule_id == rule_id) {
+				if (owner)
+					*owner = &g_pol.apps[i];
+				return &g_pol.apps[i].hosts[h];
+			}
+	return NULL;
+}
+
+ip_rule *pol_find_ip(uint32_t rule_id)
+{
+	if (!rule_id)
+		return NULL;
+	for (int i = 0; i < g_pol.n_ipr; i++)
+		if (g_pol.ipr[i].rule_id == rule_id)
+			return &g_pol.ipr[i];
+	return NULL;
+}
+
+/* does `addr` (network order, 4 or 16 bytes) fall inside the rule's prefix */
+int pol_ip_in_rule(const ip_rule *r, int fam, const void *addr)
+{
+	if (r->fam != fam)
+		return 0;
+	const uint8_t *a = addr, *b = fam == 4 ? (const uint8_t *)&r->ip4 : r->ip6;
+	int bits = r->prefix, full = bits / 8, rem = bits % 8;
+	if (memcmp(a, b, (size_t)full))
+		return 0;
+	if (!rem)
+		return 1;
+	uint8_t m = (uint8_t)(0xff << (8 - rem));
+	return (a[full] & m) == (b[full] & m);
+}
+
+/* The ip rule the hooks consult for {uid, addr} (ng_policy order): the
+ * app's own rules before uid-wildcard ones, the longest prefix inside a
+ * scope (an exact address is the longest); on a tie the later rule wins,
+ * as it overwrites the same map key. Port and proto are not considered. */
+ip_rule *pol_ip_cover(uint32_t uid, int fam, const void *addr)
+{
+	long long now = now_ms();
+	uint32_t scope[2] = { uid, NG_UID_ANY };
+	for (int s = 0; s < 2; s++) {
+		ip_rule *best = NULL;
+		for (int i = 0; i < g_pol.n_ipr; i++) {
+			ip_rule *r = &g_pol.ipr[i];
+			if (!r->enabled || r->action == ACT_ASK ||
+			    (r->expires_ms && r->expires_ms < now) ||
+			    pol_ip_rule_uid(r) != scope[s] || !pol_ip_in_rule(r, fam, addr))
+				continue;
+			if (!best || r->prefix >= best->prefix)
+				best = r;
+		}
+		if (best)
+			return best;
+	}
+	return NULL;
+}
+
+/* uid an ip rule applies to (NG_UID_ANY for wildcard rows) */
+uint32_t pol_ip_rule_uid(const ip_rule *r)
+{
+	uint32_t uid = r->uid;
+	if (uid == NG_UID_NONE && r->pkg[0])
+		uid = pol_uid_of(r->pkg);
+	if (uid == NG_UID_NONE && r->pkg[0])
+		return NG_UID_NONE; /* pkg not installed: rule dormant */
+	if (uid == NG_UID_NONE)
+		uid = NG_UID_ANY;
+	return uid;
 }
 
 static int g_dirty; /* plane state changed (disable/consume): rebuild soon */
@@ -217,168 +402,191 @@ int pol_take_dirty(void)
 	g_dirty = 0;
 	return d;
 }
+void pol_mark_dirty(void) { g_dirty = 1; }
 
 void pol_note_hits(uint32_t rule_id, uint32_t n)
 {
 	long long now = now_ms();
-	for (int i = 0; i < g_pol.n_apps; i++) {
-		for (int h = 0; h < g_pol.apps[i].nhosts; h++) {
-			host_rule *hr = &g_pol.apps[i].hosts[h];
-			if (hr->rule_id != rule_id)
-				continue;
-			hr->hits += n;
-			hr->last_hit_ms = now;
-			if (hr->enabled && hr->once_hits && hr->hits >= hr->once_hits) {
-				hr->enabled = 0;
-				g_dirty = 1;
-			}
-			return;
+	host_rule *hr = pol_find_host(rule_id, NULL);
+	if (hr) {
+		hr->hits += n;
+		hr->last_hit_ms = now;
+		if (hr->enabled && hr->once_hits && hr->hits >= hr->once_hits) {
+			hr->enabled = 0;
+			g_dirty = 1;
 		}
+		return;
 	}
-	for (int i = 0; i < g_pol.n_ipr; i++) {
-		ip_rule *r = &g_pol.ipr[i];
-		if (r->rule_id != rule_id)
-			continue;
+	ip_rule *r = pol_find_ip(rule_id);
+	if (r) {
 		r->hits += n;
 		r->last_hit_ms = now;
 		if (r->enabled && r->once_hits && r->hits >= r->once_hits) {
 			r->enabled = 0;
 			g_dirty = 1;
 		}
-		return;
 	}
 }
 
 /* ---------- load ---------- */
-static int pol_load_buf(char *buf, size_t len);
-static int pol_defaults(void);
-int pol_load(const char *path)
+static void pol_free_all(void)
 {
-	char *buf;
-	size_t len;
-	if (read_file(path, &buf, &len) < 0) {
-		ng_log("pol: no policy at %s, defaults", path);
-		return -1;
-	}
-	pol_defaults();
-	int rc = pol_load_buf(buf, len);
-	free(buf);
-	return rc;
+	for (int i = 0; i < g_pol.n_apps; i++)
+		app_free(&g_pol.apps[i]);
 }
 
-static int pol_defaults(void)
+static void pol_defaults(void)
 {
+	pol_free_all();
 	memset(&g_pol, 0, sizeof g_pol);
 	g_pol.mode_enforce = 1;
 	g_pol.app_default = ACT_DENY;
 	g_pol.prompt_timeout_ms = 60000;
 	g_pol.on_timeout_allow = 0;
-	g_pol.learn_allow = 1;
-
+	g_pol.dns_open_default = 1;
+	g_pol.learn_floor_s = NG_LEARN_FLOOR_DEFAULT_S;
 	g_pol.cache_ttl_floor = 60;
 	g_pol.next_rule_id = 1;
+}
+
+static int parse_dest(const char *dst, ip_rule *ir)
+{
+	char tmp[64];
+	snprintf(tmp, sizeof tmp, "%s", dst);
+	char *slash = strchr(tmp, '/');
+	int plen = -1;
+	if (slash) {
+		*slash = 0;
+		plen = atoi(slash + 1);
+	}
+	if (!str2ip4(tmp, &ir->ip4)) {
+		ir->fam = 4;
+		if (plen < 0 || plen > 32)
+			plen = 32;
+	} else if (!str2ip6(tmp, ir->ip6)) {
+		ir->fam = 6;
+		if (plen < 0 || plen > 128)
+			plen = 128;
+	} else {
+		return -1;
+	}
+	ir->prefix = (uint8_t)plen;
 	return 0;
 }
 
+/* ids: keep stored ids when present and unique; number the rest after */
+static int id_taken(uint32_t id)
+{
+	return pol_find_host(id, NULL) || pol_find_ip(id);
+}
 
-static int pol_load_buf(char *buf, size_t len)
+static void host_from_json(host_rule *hr, jval *h)
+{
+	char norm[192];
+	const char *pat = jstr(h, "host");
+	if (pol_norm_host(pat, norm, sizeof norm) == 0)
+		snprintf(hr->pattern, sizeof hr->pattern, "%s", norm);
+	else
+		snprintf(hr->pattern, sizeof hr->pattern, "%s", pat);
+	hr->exact = hr->pattern[0] == '=';
+	hr->action = s2act(jstr(h, "action"));
+	hr->proto = (uint8_t)jnum(h, "proto", 0);
+	hr->port = (uint16_t)jnum(h, "port", 0);
+	hr->expires_ms = (long long)jnum(h, "expires_ms", 0);
+	hr->enabled = jbool(h, "enabled", 1);
+	hr->once_hits = (uint32_t)jnum(h, "once_hits", 0);
+	hr->hits = (uint32_t)jnum(h, "hits", 0);
+	hr->last_hit_ms = (long long)jnum(h, "last_hit_ms", 0);
+	hr->created_ms = (long long)jnum(h, "created_ms", 0);
+	const char *hd = jstr(h, "desc");
+	if (hd)
+		snprintf(hr->desc, sizeof hr->desc, "%s", hd);
+}
+
+static int pol_load_buf(const char *buf, size_t len)
 {
 	jval *root = json_parse(buf, len);
-	if (!root) {
+	if (!root || root->kind != 'O') {
+		json_free(root);
 		ng_log("pol: parse error in policy");
 		return -1;
 	}
 	const char *mode = jstr(root, "mode");
-	g_pol.mode_enforce = mode && !strcmp(mode, "enforce");
+	g_pol.mode_enforce = !mode || strcmp(mode, "monitor");
 	g_pol.app_default = s2act(jstr(root, "default"));
+	if (g_pol.app_default == ACT_KILL)
+		g_pol.app_default = ACT_DENY;
 	g_pol.prompt_timeout_ms = (int)jnum(root, "prompt_timeout_ms", 60000);
 	g_pol.on_timeout_allow = jbool(root, "on_timeout_allow", 0);
-	g_pol.learn_allow = jbool(root, "learn_allow", 1);
 	g_pol.cache_ttl_floor = (long long)jnum(root, "cache_ttl_floor", 60);
-
 	g_pol.dns_open_default = jbool(root, "dns_open_default", 1);
+	g_pol.learn_floor_s = (long long)jnum(root, "learn_floor_s",
+	                                      NG_LEARN_FLOOR_DEFAULT_S);
 
-jval *ups = jobj_get(root, "upstream_dns");
+	jval *ups = jobj_get(root, "upstream_dns");
 	if (ups && ups->kind == 'A') {
 		for (jval *v = ups->child; v && g_pol.n_upstream < NG_MAX_UPSTREAM; v = v->next)
-			if (v->kind == 'S' && v->str) {
+			if (v->kind == 'S' && v->str && v->str[0]) {
 				snprintf(g_pol.upstream[g_pol.n_upstream],
 				         sizeof g_pol.upstream[0], "%s", v->str);
 				g_pol.n_upstream++;
 			}
 	}
-	(void)ups;
+
+	/* pass 1: rules with their stored ids (0 = assign later) */
 	jval *apps = jobj_get(root, "apps");
 	if (apps && apps->kind == 'A') {
-		for (jval *a = apps->child; a && g_pol.n_apps < NG_MAX_APPS; a = a->next) {
+		for (jval *a = apps->child; a; a = a->next) {
 			if (a->kind != 'O')
 				continue;
 			const char *pkg = jstr(a, "pkg");
-			if (!pkg)
+			if (!pkg || !pkg[0])
 				continue;
-			app_rule *ar = &g_pol.apps[g_pol.n_apps++];
-			snprintf(ar->pkg, sizeof ar->pkg, "%s", pkg);
-			ar->enabled = 1;
-			ar->def = s2act(jstr(a, "action"));
-			ar->uid_base = pol_uid_of(pkg);
+			app_rule *ar = app_add(pkg);
+			if (!ar)
+				continue;
+			const char *act = jstr(a, "action");
+			enum rule_action pa;
+			if (act && !pol_parse_act(act, &pa)) {
+				ar->def = pa;
+				ar->has_def = 1;
+			}
+			const char *lab = jstr(a, "label");
+			if (lab)
+				snprintf(ar->label, sizeof ar->label, "%s", lab);
 			jval *hs = jobj_get(a, "hosts");
-			if (hs && hs->kind == 'A') {
-				for (jval *h = hs->child; h && ar->nhosts < 16; h = h->next) {
-					if (h->kind != 'O')
-						continue;
-					const char *pat = jstr(h, "host");
-					if (!pat)
-						continue;
-					host_rule *hr = &ar->hosts[ar->nhosts++];
-					snprintf(hr->pattern, sizeof hr->pattern, "%s", pat);
-					hr->exact = pat[0] == '=';
-					hr->action = s2act(jstr(h, "action"));
-					hr->proto = (uint8_t)jnum(h, "proto", 0);
-					hr->port = (uint16_t)jnum(h, "port", 0);
-					hr->expires_ms = (long long)jnum(h, "expires_ms", 0);
-					hr->enabled = jbool(h, "enabled", 1);
-					hr->once_hits = (uint32_t)jnum(h, "once_hits", 0);
-					hr->hits = (uint32_t)jnum(h, "hits", 0);
-					hr->last_hit_ms = (long long)jnum(h, "last_hit_ms", 0);
-					const char *hd = jstr(h, "desc");
-					if (hd)
-						snprintf(hr->desc, sizeof hr->desc, "%s", hd);
-					hr->rule_id = g_pol.next_rule_id++;
-				}
+			if (!hs || hs->kind != 'A')
+				continue;
+			for (jval *h = hs->child; h; h = h->next) {
+				if (h->kind != 'O' || !jstr(h, "host"))
+					continue;
+				uint32_t id = (uint32_t)jnum(h, "rule_id", 0);
+				if (id && id_taken(id))
+					id = 0;
+				host_rule *hr = host_add(ar);
+				if (!hr)
+					break;
+				host_from_json(hr, h);
+				hr->rule_id = id;
 			}
 		}
 	}
 	jval *ips = jobj_get(root, "ip_rules");
 	if (ips && ips->kind == 'A') {
 		for (jval *r = ips->child; r && g_pol.n_ipr < NG_MAX_IPRULES; r = r->next) {
-			if (r->kind != 'O')
+			if (r->kind != 'O' || !jstr(r, "dest"))
 				continue;
-			ip_rule *ir = &g_pol.ipr[g_pol.n_ipr++];
+			ip_rule *ir = &g_pol.ipr[g_pol.n_ipr];
+			memset(ir, 0, sizeof *ir);
+			if (parse_dest(jstr(r, "dest"), ir) < 0)
+				continue;
 			const char *pkg = jstr(r, "pkg");
 			if (pkg)
 				snprintf(ir->pkg, sizeof ir->pkg, "%s", pkg);
-			ir->uid = r->kind ? (uint32_t)jnum(r, "uid", 0xffffffffL) : 0xffffffffu;
-			const char *dst = jstr(r, "dest");
-			if (dst) {
-				char tmp[64];
-				snprintf(tmp, sizeof tmp, "%s", dst);
-				char *slash = strchr(tmp, '/');
-				int plen = 0;
-				if (slash) {
-					*slash = 0;
-					plen = atoi(slash + 1);
-				}
-				if (!str2ip4(tmp, &ir->ip4)) {
-					ir->fam = 4;
-					ir->prefix = plen ? (uint8_t)plen : 32;
-				} else if (!str2ip6(tmp, ir->ip6)) {
-					ir->fam = 6;
-					ir->prefix = plen ? (uint8_t)plen : 128;
-				} else {
-					g_pol.n_ipr--;
-					continue;
-				}
-			}
+			double u = jnum(r, "uid", -1);
+			ir->uid = (u < 0 || u >= 4294967295.0) ? NG_UID_NONE : (uint32_t)u;
+			if (ir->uid == NG_UID_ANY)
+				ir->uid = NG_UID_NONE;
 			ir->proto = (uint8_t)jnum(r, "proto", 0);
 			ir->port = (uint16_t)jnum(r, "port", 0);
 			ir->action = s2act(jstr(r, "action"));
@@ -387,33 +595,394 @@ jval *ups = jobj_get(root, "upstream_dns");
 			ir->once_hits = (uint32_t)jnum(r, "once_hits", 0);
 			ir->hits = (uint32_t)jnum(r, "hits", 0);
 			ir->last_hit_ms = (long long)jnum(r, "last_hit_ms", 0);
+			ir->created_ms = (long long)jnum(r, "created_ms", 0);
 			const char *rd = jstr(r, "desc");
 			if (rd)
 				snprintf(ir->desc, sizeof ir->desc, "%s", rd);
-			ir->rule_id = g_pol.next_rule_id++;
+			uint32_t id = (uint32_t)jnum(r, "rule_id", 0);
+			ir->rule_id = (id && !id_taken(id)) ? id : 0;
+			g_pol.n_ipr++;
 		}
 	}
 	json_free(root);
-	load_labels();
-	pol_rescan_pkgs();
-	ng_log("pol: loaded mode=%s default=%s apps=%d iprules=%d",
-	     g_pol.mode_enforce ? "enforce" : "monitor", act2s(g_pol.app_default),
-	     g_pol.n_apps, g_pol.n_ipr);
+
+	/* pass 2: next id after the highest stored one; number the rest */
+	uint32_t maxid = 0;
+	for (int i = 0; i < g_pol.n_apps; i++)
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
+			if (g_pol.apps[i].hosts[h].rule_id > maxid)
+				maxid = g_pol.apps[i].hosts[h].rule_id;
+	for (int i = 0; i < g_pol.n_ipr; i++)
+		if (g_pol.ipr[i].rule_id > maxid)
+			maxid = g_pol.ipr[i].rule_id;
+	g_pol.next_rule_id = maxid + 1;
+	for (int i = 0; i < g_pol.n_apps; i++)
+		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
+			if (!g_pol.apps[i].hosts[h].rule_id)
+				g_pol.apps[i].hosts[h].rule_id = g_pol.next_rule_id++;
+	for (int i = 0; i < g_pol.n_ipr; i++)
+		if (!g_pol.ipr[i].rule_id)
+			g_pol.ipr[i].rule_id = g_pol.next_rule_id++;
+
+	ng_log("pol: loaded mode=%s default=%s apps=%d iprules=%d next_id=%u",
+	       g_pol.mode_enforce ? "enforce" : "monitor",
+	       pol_act_name(g_pol.app_default), g_pol.n_apps, g_pol.n_ipr,
+	       g_pol.next_rule_id);
 	return 0;
+}
+
+int pol_load(const char *path)
+{
+	char *buf;
+	size_t len;
+	pol_defaults();
+	if (n_pkgmap == 0)
+		pol_rescan_pkgs();
+	if (read_file(path, &buf, &len) < 0) {
+		ng_log("pol: no policy at %s, defaults", path);
+		return -1;
+	}
+	int rc = pol_load_buf(buf, len);
+	free(buf);
+	if (rc < 0)
+		pol_defaults();
+	return rc;
 }
 
 int pol_import_json(const char *json, size_t len, char *err, size_t errl)
 {
-	char *cp = malloc(len + 1);
-	if (!cp) { snprintf(err, errl, "oom"); return -1; }
-	memcpy(cp, json, len);
-	cp[len] = 0;
-	pol_defaults();
-	int rc = pol_load_buf(cp, len);
-	free(cp);
-	if (rc != 0)
+	jval *probe = json_parse(json, len);
+	int ok = probe && probe->kind == 'O';
+	json_free(probe);
+	if (!ok) {
 		snprintf(err, errl, "parse error (expect full policy dump format)");
-	return rc == 0 ? 0 : -1;
+		return -1;
+	}
+	pol_defaults();
+	return pol_load_buf(json, len) == 0 ? 0 : -1;
+}
+
+/* ---------- save ---------- */
+static void dump_host(sbuf *o, const host_rule *hr)
+{
+	sb_puts(o, "{ \"host\": \"");
+	sb_putsz(o, hr->pattern);
+	sb_printf(o, "\", \"action\": \"%s\", \"rule_id\": %u",
+	          pol_act_name(hr->action), hr->rule_id);
+	if (hr->proto)
+		sb_printf(o, ", \"proto\": %u", hr->proto);
+	if (hr->port)
+		sb_printf(o, ", \"port\": %u", hr->port);
+	if (hr->expires_ms)
+		sb_printf(o, ", \"expires_ms\": %lld", hr->expires_ms);
+	if (!hr->enabled)
+		sb_puts(o, ", \"enabled\": false");
+	if (hr->hits)
+		sb_printf(o, ", \"hits\": %u", hr->hits);
+	if (hr->last_hit_ms)
+		sb_printf(o, ", \"last_hit_ms\": %lld", hr->last_hit_ms);
+	if (hr->once_hits)
+		sb_printf(o, ", \"once_hits\": %u", hr->once_hits);
+	if (hr->created_ms)
+		sb_printf(o, ", \"created_ms\": %lld", hr->created_ms);
+	if (hr->desc[0]) {
+		sb_puts(o, ", \"desc\": \"");
+		sb_putsz(o, hr->desc);
+		sb_puts(o, "\"");
+	}
+	sb_puts(o, " }");
+}
+
+void pol_ip_dest_str(const ip_rule *r, char *out, size_t n)
+{
+	char ab[64];
+	if (r->fam == 4)
+		ip4str(r->ip4, ab);
+	else
+		ip6str(r->ip6, ab);
+	if (r->prefix != (r->fam == 4 ? 32 : 128))
+		snprintf(out, n, "%s/%u", ab, r->prefix);
+	else
+		snprintf(out, n, "%s", ab);
+}
+
+void pol_dump_ip_rule(sbuf *o, const ip_rule *r)
+{
+	char dst[80];
+	pol_ip_dest_str(r, dst, sizeof dst);
+	sb_printf(o, "{ \"dest\": \"%s\", \"action\": \"%s\", \"rule_id\": %u",
+	          dst, pol_act_name(r->action), r->rule_id);
+	if (r->uid != NG_UID_NONE)
+		sb_printf(o, ", \"uid\": %u", r->uid);
+	if (r->pkg[0]) {
+		sb_puts(o, ", \"pkg\": \"");
+		sb_putsz(o, r->pkg);
+		sb_puts(o, "\"");
+	}
+	if (r->proto)
+		sb_printf(o, ", \"proto\": %u", r->proto);
+	if (r->port)
+		sb_printf(o, ", \"port\": %u", r->port);
+	if (r->expires_ms)
+		sb_printf(o, ", \"expires_ms\": %lld", r->expires_ms);
+	if (!r->enabled)
+		sb_puts(o, ", \"enabled\": false");
+	if (r->hits)
+		sb_printf(o, ", \"hits\": %u", r->hits);
+	if (r->last_hit_ms)
+		sb_printf(o, ", \"last_hit_ms\": %lld", r->last_hit_ms);
+	if (r->once_hits)
+		sb_printf(o, ", \"once_hits\": %u", r->once_hits);
+	if (r->created_ms)
+		sb_printf(o, ", \"created_ms\": %lld", r->created_ms);
+	if (r->desc[0]) {
+		sb_puts(o, ", \"desc\": \"");
+		sb_putsz(o, r->desc);
+		sb_puts(o, "\"");
+	}
+	sb_puts(o, " }");
+}
+
+void pol_dump_host_rule(sbuf *o, const host_rule *hr) { dump_host(o, hr); }
+
+void pol_json_dump(sbuf *o)
+{
+	sb_puts(o, "{\n  \"version\": 2,\n");
+	sb_printf(o, "  \"mode\": \"%s\",\n  \"default\": \"%s\",\n",
+	          g_pol.mode_enforce ? "enforce" : "monitor",
+	          pol_act_name(g_pol.app_default));
+	sb_printf(o, "  \"prompt_timeout_ms\": %d,\n  \"on_timeout_allow\": %s,\n",
+	          g_pol.prompt_timeout_ms,
+	          g_pol.on_timeout_allow ? "true" : "false");
+	sb_printf(o, "  \"dns_open_default\": %s,\n  \"learn_floor_s\": %lld,\n"
+	             "  \"cache_ttl_floor\": %lld,\n",
+	          g_pol.dns_open_default ? "true" : "false",
+	          g_pol.learn_floor_s, g_pol.cache_ttl_floor);
+	sb_puts(o, "  \"upstream_dns\": [");
+	for (int i = 0; i < g_pol.n_upstream; i++) {
+		sb_puts(o, i ? ", \"" : "\"");
+		sb_putsz(o, g_pol.upstream[i]);
+		sb_puts(o, "\"");
+	}
+	sb_puts(o, "],\n  \"apps\": [\n");
+	int first = 1;
+	for (int i = 0; i < g_pol.n_apps; i++) {
+		app_rule *a = &g_pol.apps[i];
+		if (!a->has_def && !a->nhosts && !a->label[0])
+			continue;
+		sb_puts(o, first ? "    { \"pkg\": \"" : "   ,{ \"pkg\": \"");
+		first = 0;
+		sb_putsz(o, a->pkg);
+		sb_puts(o, "\"");
+		if (a->has_def)
+			sb_printf(o, ", \"action\": \"%s\"", pol_act_name(a->def));
+		if (a->label[0]) {
+			sb_puts(o, ", \"label\": \"");
+			sb_putsz(o, a->label);
+			sb_puts(o, "\"");
+		}
+		if (a->nhosts) {
+			sb_puts(o, ", \"hosts\": [\n");
+			for (int h = 0; h < a->nhosts; h++) {
+				sb_puts(o, h ? "       ," : "        ");
+				dump_host(o, &a->hosts[h]);
+				sb_puts(o, "\n");
+			}
+			sb_puts(o, "      ]");
+		}
+		sb_puts(o, " }\n");
+	}
+	sb_puts(o, "  ],\n  \"ip_rules\": [\n");
+	for (int i = 0; i < g_pol.n_ipr; i++) {
+		sb_puts(o, i ? "   ," : "    ");
+		pol_dump_ip_rule(o, &g_pol.ipr[i]);
+		sb_puts(o, "\n");
+	}
+	sb_puts(o, "  ]\n}\n");
+}
+
+void pol_save(const char *path)
+{
+	sbuf o;
+	sb_init(&o);
+	pol_json_dump(&o);
+	if (write_file_atomic(path, o.b, o.len) < 0)
+		ng_log("pol: save failed: %s", strerror(errno));
+	sb_free(&o);
+}
+
+/* ---------- CRUD via API ---------- */
+/* rule spec JSON:
+ * {"pkg":"com.x","action":"allow|deny|ask|kill|default"}         app mode
+ * {"pkg":"com.x","host":"example.com","action":"allow",
+ *  "port":0,"proto":0,"ttl_ms":0,"once_hits":0,"desc":"..."}      host rule
+ * {"pkg"|"uid":N,"dest":"1.2.3.4[/24]","action":"allow",...}     ip rule
+ * A rule identical in (app, pattern|dest, proto, port) is updated in
+ * place (keeps its id and statistics) instead of being duplicated.
+ * *id_out = the created/updated rule id (0 for app-mode changes). */
+int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl,
+                      uint32_t *id_out)
+{
+	jval *r = json_parse(json, len);
+	uint32_t dummy;
+	if (!id_out)
+		id_out = &dummy;
+	*id_out = 0;
+	if (!r || r->kind != 'O') {
+		json_free(r);
+		snprintf(err, errl, "bad json");
+		return -1;
+	}
+	const char *pkg = jstr(r, "pkg");
+	const char *host = jstr(r, "host");
+	const char *dest = jstr(r, "dest");
+	const char *action = jstr(r, "action");
+	enum rule_action act = ACT_DENY;
+	long long now = now_ms();
+	int rc = -1;
+
+	if (pkg && !pkg[0])
+		pkg = NULL;
+	if (pkg && !host && !dest) {
+		app_rule *a = app_add(pkg);
+		if (!a) {
+			snprintf(err, errl, "app table full");
+		} else if (action && !strcmp(action, "default")) {
+			a->has_def = 0;
+			rc = 0;
+		} else if (pol_parse_act(action, &act) < 0) {
+			snprintf(err, errl, "bad action");
+		} else if (!strcmp(pkg, "system") &&
+		           act != ACT_ALLOW && act != ACT_DENY) {
+			/* privileged uids are never held or killed by mode:
+			 * the bucket is either open or rule-listed */
+			snprintf(err, errl, "system services: mode allow or deny");
+		} else {
+			a->def = act;
+			a->has_def = 1;
+			rc = 0;
+		}
+		goto out;
+	}
+	if (pol_parse_act(action, &act) < 0 || act == ACT_KILL) {
+		snprintf(err, errl, "bad action (allow|deny|ask)");
+		goto out;
+	}
+	long long ttl = (long long)jnum(r, "ttl_ms", 0);
+	long long exp = (long long)jnum(r, "expires_ms", 0);
+	if (ttl > 0)
+		exp = now + ttl;
+	if (host) {
+		char norm[192];
+		if (!pkg) {
+			snprintf(err, errl, "host rule needs pkg");
+			goto out;
+		}
+		if (pol_norm_host(host, norm, sizeof norm) < 0) {
+			snprintf(err, errl, "bad host pattern");
+			goto out;
+		}
+		app_rule *a = app_add(pkg);
+		if (!a) {
+			snprintf(err, errl, "app table full");
+			goto out;
+		}
+		uint8_t proto = (uint8_t)jnum(r, "proto", 0);
+		uint16_t port = (uint16_t)jnum(r, "port", 0);
+		host_rule *hr = NULL;
+		for (int h = 0; h < a->nhosts; h++)
+			if (!strcmp(a->hosts[h].pattern, norm) &&
+			    a->hosts[h].proto == proto && a->hosts[h].port == port)
+				hr = &a->hosts[h];
+		if (!hr) {
+			hr = host_add(a);
+			if (!hr) {
+				snprintf(err, errl, "too many hosts for this app");
+				goto out;
+			}
+			snprintf(hr->pattern, sizeof hr->pattern, "%s", norm);
+			hr->exact = norm[0] == '=';
+			hr->proto = proto;
+			hr->port = port;
+			hr->rule_id = g_pol.next_rule_id++;
+			hr->created_ms = now;
+		}
+		hr->action = act;
+		hr->expires_ms = exp;
+		hr->enabled = jbool(r, "enabled", 1);
+		hr->once_hits = (uint32_t)jnum(r, "once_hits", 0);
+		if (hr->once_hits && hr->hits >= hr->once_hits)
+			hr->hits = 0; /* re-armed one-shot */
+		const char *d = jstr(r, "desc");
+		if (d)
+			snprintf(hr->desc, sizeof hr->desc, "%s", d);
+		*id_out = hr->rule_id;
+		rc = 0;
+		goto out;
+	}
+	if (dest) {
+		ip_rule tmp;
+		memset(&tmp, 0, sizeof tmp);
+		if (pkg && !strcmp(pkg, "system")) {
+			/* the bucket has no uid of its own; a pkg-bound row
+			 * would stay dormant forever */
+			snprintf(err, errl, "address rules for system services "
+			         "need a uid (the bucket takes domain rules)");
+			goto out;
+		}
+		if (parse_dest(dest, &tmp) < 0) {
+			snprintf(err, errl, "bad dest");
+			goto out;
+		}
+		double u = jnum(r, "uid", -1);
+		tmp.uid = (u < 0 || u >= 4294967295.0) ? NG_UID_NONE : (uint32_t)u;
+		if (tmp.uid == NG_UID_ANY)
+			tmp.uid = NG_UID_NONE;
+		if (pkg)
+			snprintf(tmp.pkg, sizeof tmp.pkg, "%s", pkg);
+		tmp.proto = (uint8_t)jnum(r, "proto", 0);
+		tmp.port = (uint16_t)jnum(r, "port", 0);
+		ip_rule *ir = NULL;
+		for (int i = 0; i < g_pol.n_ipr; i++) {
+			ip_rule *x = &g_pol.ipr[i];
+			if (x->fam == tmp.fam && x->prefix == tmp.prefix &&
+			    x->uid == tmp.uid && !strcmp(x->pkg, tmp.pkg) &&
+			    x->proto == tmp.proto && x->port == tmp.port &&
+			    (tmp.fam == 4 ? x->ip4 == tmp.ip4
+			                  : !memcmp(x->ip6, tmp.ip6, 16)))
+				ir = x;
+		}
+		if (!ir) {
+			if (g_pol.n_ipr >= NG_MAX_IPRULES) {
+				snprintf(err, errl, "ip rule table full");
+				goto out;
+			}
+			ir = &g_pol.ipr[g_pol.n_ipr++];
+			*ir = tmp;
+			ir->rule_id = g_pol.next_rule_id++;
+			ir->created_ms = now;
+		}
+		ir->action = act;
+		ir->expires_ms = exp;
+		ir->enabled = jbool(r, "enabled", 1);
+		ir->once_hits = (uint32_t)jnum(r, "once_hits", 0);
+		if (ir->once_hits && ir->hits >= ir->once_hits)
+			ir->hits = 0;
+		const char *d = jstr(r, "desc");
+		if (d)
+			snprintf(ir->desc, sizeof ir->desc, "%s", d);
+		*id_out = ir->rule_id;
+		rc = 0;
+		goto out;
+	}
+	snprintf(err, errl, "need pkg (+host) or dest");
+out:
+	json_free(r);
+	if (rc == 0) {
+		g_dirty = 1;
+		pol_apply_bpf();
+	}
+	return rc;
 }
 
 int pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl)
@@ -421,31 +990,46 @@ int pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl)
 	jval *r = json_parse(json, len);
 	if (!r) { snprintf(err, errl, "bad json"); return -1; }
 	uint32_t id = (uint32_t)jnum(r, "rule_id", 0);
-	void *found = NULL;
-	int is_host = 0;
-	for (int i = 0; !found && i < g_pol.n_apps; i++)
-		for (int h = 0; h < g_pol.apps[i].nhosts; h++)
-			if (g_pol.apps[i].hosts[h].rule_id == id) {
-				found = &g_pol.apps[i].hosts[h]; is_host = 1; break;
-			}
-	for (int i = 0; !found && i < g_pol.n_ipr; i++)
-		if (g_pol.ipr[i].rule_id == id) { found = &g_pol.ipr[i]; break; }
-	if (!found) { json_free(r); snprintf(err, errl, "rule_id not found"); return -1; }
-	long long v;
-	const char *d;
+	host_rule *hr = pol_find_host(id, NULL);
+	ip_rule *ir = hr ? NULL : pol_find_ip(id);
+	if (!hr && !ir) {
+		json_free(r);
+		snprintf(err, errl, "rule_id not found");
+		return -1;
+	}
+	const char *d = jstr(r, "desc");
+	double v;
 	int en;
-	if (is_host) {
-		host_rule *hr = found;
-		if ((d = jstr(r, "desc"))) snprintf(hr->desc, sizeof hr->desc, "%s", d);
-		if ((v = jnum(r, "expires_ms", -1)) != -1) hr->expires_ms = v;
-		if ((v = jnum(r, "once_hits", -1)) != -1) hr->once_hits = (uint32_t)v;
-		if ((en = jbool(r, "enabled", -1)) != -1) hr->enabled = en;
-	} else {
-		ip_rule *ir = found;
-		if ((d = jstr(r, "desc"))) snprintf(ir->desc, sizeof ir->desc, "%s", d);
-		if ((v = jnum(r, "expires_ms", -1)) != -1) ir->expires_ms = v;
-		if ((v = jnum(r, "once_hits", -1)) != -1) ir->once_hits = (uint32_t)v;
-		if ((en = jbool(r, "enabled", -1)) != -1) ir->enabled = en;
+	enum rule_action act;
+	const char *as = jstr(r, "action");
+	if (as && (pol_parse_act(as, &act) < 0 || act == ACT_KILL)) {
+		json_free(r);
+		snprintf(err, errl, "bad action");
+		return -1;
+	}
+	long long *exp = hr ? &hr->expires_ms : &ir->expires_ms;
+	uint32_t *once = hr ? &hr->once_hits : &ir->once_hits;
+	uint32_t *hits = hr ? &hr->hits : &ir->hits;
+	int *enabled = hr ? &hr->enabled : &ir->enabled;
+	char *desc = hr ? hr->desc : ir->desc;
+	if (d)
+		snprintf(desc, 96, "%s", d);
+	if ((v = jnum(r, "expires_ms", -1)) != -1)
+		*exp = (long long)v;
+	if ((v = jnum(r, "ttl_ms", -1)) > 0)
+		*exp = now_ms() + (long long)v;
+	if ((v = jnum(r, "once_hits", -1)) != -1) {
+		*once = (uint32_t)v;
+		if (*once)
+			*hits = 0;
+	}
+	if ((en = jbool(r, "enabled", -1)) != -1)
+		*enabled = en;
+	if (as) {
+		if (hr)
+			hr->action = act;
+		else
+			ir->action = act;
 	}
 	g_dirty = 1;
 	json_free(r);
@@ -470,295 +1054,92 @@ void pol_counts(int *total, int *active)
 	*active = a;
 }
 
-/* ---------- save ---------- */
-void pol_json_dump(sbuf *o)
+static int del_host_by_id(uint32_t id, const char *pkg_or_null)
 {
-	sb_puts(o, "{\n  \"version\": 1,\n  \"mode\": ");
-	sb_printf(o, "\"%s\",\n  \"default\": \"%s\",\n",
-	          g_pol.mode_enforce ? "enforce" : "monitor",
-	          act2s(g_pol.app_default));
-	sb_printf(o, "  \"prompt_timeout_ms\": %d,\n  \"on_timeout_allow\": %s,\n",
-	          g_pol.prompt_timeout_ms,
-	          g_pol.on_timeout_allow ? "true" : "false");
-	sb_puts(o, "  \"upstream_dns\": [");
-	for (int i = 0; i < g_pol.n_upstream; i++)
-		sb_printf(o, "%s\"%s\"", i ? ", " : "", g_pol.upstream[i]);
-	sb_puts(o, "],\n  \"apps\": [\n");
-	int first = 1;
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];
-		if (!a->enabled && !a->nhosts)
+		if (pkg_or_null && strcmp(a->pkg, pkg_or_null))
 			continue;
-		sb_printf(o, "    %s{ \"pkg\": \"", first ? "" : ",");
-		first = 0;
-		sb_putsz(o, a->pkg);
-		sb_printf(o, "\", \"action\": \"%s\"", act2s(a->def));
-		if (a->label[0]) {
-			sb_puts(o, ", \"label\": \"");
-			sb_putsz(o, a->label);
-			sb_puts(o, "\"");
+		for (int h = 0; h < a->nhosts; h++) {
+			if (a->hosts[h].rule_id != id)
+				continue;
+			a->hosts[h] = a->hosts[a->nhosts - 1];
+			a->nhosts--;
+			if (!a->nhosts && !a->has_def && !a->label[0])
+				app_remove(i);
+			return 0;
 		}
-		if (a->nhosts) {
-			sb_puts(o, ", \"hosts\": [");
-			for (int h = 0; h < a->nhosts; h++) {
-				host_rule *hr = &a->hosts[h];
-				sb_printf(o, "%s{ \"host\": \"", h ? ", " : "");
-				sb_putsz(o, hr->pattern);
-				sb_printf(o, "\", \"action\": \"%s\", \"rule_id\": %u",
-				          act2s(hr->action), hr->rule_id);
-				if (hr->proto)
-					sb_printf(o, ", \"proto\": %u", hr->proto);
-				if (hr->port)
-					sb_printf(o, ", \"port\": %u", hr->port);
-				if (hr->expires_ms)
-					sb_printf(o, ", \"expires_ms\": %lld", hr->expires_ms);
-				if (!hr->enabled)
-					sb_puts(o, ", \"enabled\": false");
-				if (hr->hits)
-					sb_printf(o, ", \"hits\": %u", hr->hits);
-				if (hr->last_hit_ms)
-					sb_printf(o, ", \"last_hit_ms\": %lld", hr->last_hit_ms);
-				if (hr->once_hits)
-					sb_printf(o, ", \"once_hits\": %u", hr->once_hits);
-				if (hr->desc[0]) {
-					sb_puts(o, ", \"desc\": \"");
-					sb_putsz(o, hr->desc);
-					sb_puts(o, "\"");
-				}
-				sb_puts(o, " }");
-			}
-			sb_puts(o, " ]");
-		}
-		sb_puts(o, " }");
-		sb_puts(o, "\n");
 	}
-	sb_puts(o, "  ],\n  \"ip_rules\": [\n");
-	first = 1;
-	for (int i = 0; i < g_pol.n_ipr; i++) {
-		ip_rule *r = &g_pol.ipr[i];
-		char ab[64];
-		if (r->fam == 4)
-			ip4str(r->ip4, ab);
-		else
-			ip6str(r->ip6, ab);
-		sb_printf(o, "    %s{ \"dest\": \"%s/%u\", \"uid\": %u, \"action\": \"%s\", \"rule_id\": %u",
-		          first ? "" : ",", ab, r->prefix, r->uid, act2s(r->action),
-		          r->rule_id);
-		if (r->pkg[0]) {
-			sb_puts(o, ", \"pkg\": \"");
-			sb_putsz(o, r->pkg);
-			sb_puts(o, "\"");
-		}
-		if (r->proto)
-			sb_printf(o, ", \"proto\": %u", r->proto);
-		if (r->port)
-			sb_printf(o, ", \"port\": %u", r->port);
-		if (r->expires_ms)
-			sb_printf(o, ", \"expires_ms\": %lld", r->expires_ms);
-		if (!r->enabled)
-			sb_puts(o, ", \"enabled\": false");
-		if (r->hits)
-			sb_printf(o, ", \"hits\": %u", r->hits);
-		if (r->last_hit_ms)
-			sb_printf(o, ", \"last_hit_ms\": %lld", r->last_hit_ms);
-		if (r->once_hits)
-			sb_printf(o, ", \"once_hits\": %u", r->once_hits);
-		if (r->desc[0]) {
-			sb_puts(o, ", \"desc\": \"");
-			sb_putsz(o, r->desc);
-			sb_puts(o, "\"");
-		}
-		sb_puts(o, " }");
-		first = 0;
-		sb_puts(o, "\n");
-	}
-	sb_puts(o, "  ]\n}\n");
-}
-
-void pol_save(const char *path)
-{
-	sbuf o;
-	sb_init(&o);
-	pol_json_dump(&o);
-	if (write_file_atomic(path, o.b, o.len) < 0)
-		ng_log("pol: save failed: %s", strerror(errno));
-	sb_free(&o);
-}
-
-/* ---------- CRUD via API ---------- */
-/* rule spec JSON:
- * {"pkg":"com.x","action":"deny|allow|ask"}                    (app default)
- * {"pkg":"com.x","host":"example.com","action":"allow",
- *  "port":0,"proto":0,"ttl_ms":0}                              (host rule)
- * {"uid":N,"dest":"1.2.3.4/32","action":"allow",...}           (ip rule)
- */
-int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl)
-{
-	jval *r = json_parse(json, len);
-	if (!r) { snprintf(err, errl, "bad json"); return -1; }
-	const char *pkg = jstr(r, "pkg");
-	const char *host = jstr(r, "host");
-	const char *dest = jstr(r, "dest");
-	const char *action = jstr(r, "action");
-	enum rule_action act = s2act(action);
-
-	if (pkg && !host && !dest) {
-		/* set app default */
-		app_rule *a = NULL;
-		for (int i = 0; i < g_pol.n_apps; i++)
-			if (!strcmp(g_pol.apps[i].pkg, pkg)) { a = &g_pol.apps[i]; break; }
-		if (!a) {
-			if (g_pol.n_apps >= NG_MAX_APPS) { json_free(r); snprintf(err, errl, "full"); return -1; }
-			a = &g_pol.apps[g_pol.n_apps++];
-			snprintf(a->pkg, sizeof a->pkg, "%s", pkg);
-		}
-		a->enabled = 1;
-		a->def = act;
-		a->uid_base = pol_uid_of(pkg);
-		json_free(r);
-		pol_apply_bpf();
-		return 0;
-	}
-	if (pkg && host) {
-		app_rule *a = NULL;
-		for (int i = 0; i < g_pol.n_apps; i++)
-			if (!strcmp(g_pol.apps[i].pkg, pkg)) { a = &g_pol.apps[i]; break; }
-		if (!a) {
-			if (g_pol.n_apps >= NG_MAX_APPS) { json_free(r); snprintf(err, errl, "full"); return -1; }
-			a = &g_pol.apps[g_pol.n_apps++];
-			snprintf(a->pkg, sizeof a->pkg, "%s", pkg);
-			a->enabled = 1;
-			a->def = ACT_DENY;
-			a->uid_base = pol_uid_of(pkg);
-		}
-		if (a->nhosts >= 16) { json_free(r); snprintf(err, errl, "too many hosts"); return -1; }
-		host_rule *hr = &a->hosts[a->nhosts++];
-		memset(hr, 0, sizeof *hr);
-		snprintf(hr->pattern, sizeof hr->pattern, "%s", host);
-		hr->exact = host[0] == '=';
-		hr->action = act;
-		hr->proto = (uint8_t)jnum(r, "proto", 0);
-		hr->port = (uint16_t)jnum(r, "port", 0);
-		long long ttl = (long long)jnum(r, "ttl_ms", 0);
-		hr->expires_ms = ttl ? now_ms() + ttl : 0;
-		hr->rule_id = g_pol.next_rule_id++;
-		hr->enabled = jbool(r, "enabled", 1);
-		hr->once_hits = (uint32_t)jnum(r, "once_hits", 0);
-		hr->hits = 0;
-		hr->last_hit_ms = 0;
-		const char *d = jstr(r, "desc");
-		if (d)
-			snprintf(hr->desc, sizeof hr->desc, "%s", d);
-		long long exp = (long long)jnum(r, "expires_ms", 0);
-		if (exp)
-			hr->expires_ms = exp;
-		g_dirty = 1;
-		json_free(r);
-		pol_apply_bpf();
-		return 0;
-	}
-	if (dest) {
-		if (g_pol.n_ipr >= NG_MAX_IPRULES) { json_free(r); snprintf(err, errl, "full"); return -1; }
-		ip_rule *ir = &g_pol.ipr[g_pol.n_ipr++];
-		memset(ir, 0, sizeof *ir);
-		ir->uid = (uint32_t)jnum(r, "uid", 0xffffffffL);
-		if (pkg)
-			snprintf(ir->pkg, sizeof ir->pkg, "%s", pkg);
-		char tmp[64];
-		snprintf(tmp, sizeof tmp, "%s", dest);
-		char *slash = strchr(tmp, '/');
-		int plen = 0;
-		if (slash) { *slash = 0; plen = atoi(slash + 1); }
-		if (!str2ip4(tmp, &ir->ip4)) { ir->fam = 4; ir->prefix = plen ? (uint8_t)plen : 32; }
-		else if (!str2ip6(tmp, ir->ip6)) { ir->fam = 6; ir->prefix = plen ? (uint8_t)plen : 128; }
-		else { g_pol.n_ipr--; json_free(r); snprintf(err, errl, "bad dest"); return -1; }
-		ir->proto = (uint8_t)jnum(r, "proto", 0);
-		ir->port = (uint16_t)jnum(r, "port", 0);
-		ir->action = act;
-		long long ttl = (long long)jnum(r, "ttl_ms", 0);
-		ir->expires_ms = ttl ? now_ms() + ttl : 0;
-		ir->rule_id = g_pol.next_rule_id++;
-		ir->enabled = jbool(r, "enabled", 1);
-		ir->once_hits = (uint32_t)jnum(r, "once_hits", 0);
-		const char *d = jstr(r, "desc");
-		if (d)
-			snprintf(ir->desc, sizeof ir->desc, "%s", d);
-		long long exp = (long long)jnum(r, "expires_ms", 0);
-		if (exp)
-			ir->expires_ms = exp;
-		g_dirty = 1;
-		json_free(r);
-		pol_apply_bpf();
-		return 0;
-	}
-	json_free(r);
-	snprintf(err, errl, "need pkg or dest (+host)");
 	return -1;
 }
 
-/* id_spec: "app:<pkg>" | "host:<pkg>:<rule_id>" | "ip:<rule_id>" */
+static int del_ip_by_id(uint32_t id)
+{
+	for (int i = 0; i < g_pol.n_ipr; i++) {
+		if (g_pol.ipr[i].rule_id == id) {
+			g_pol.ipr[i] = g_pol.ipr[g_pol.n_ipr - 1];
+			g_pol.n_ipr--;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+/* id_spec: "id:<n>" | "app:<pkg>" | "host:<pkg>:<id>" | "ip:<id>" */
 int pol_del_rule(const char *spec, char *err, size_t errl)
 {
+	int rc = -1;
 	if (!strncmp(spec, "app:", 4)) {
-		const char *pkg = spec + 4;
-		for (int i = 0; i < g_pol.n_apps; i++) {
-			if (!strcmp(g_pol.apps[i].pkg, pkg)) {
-				g_pol.apps[i] = g_pol.apps[g_pol.n_apps - 1];
-				g_pol.n_apps--;
-				pol_apply_bpf();
-				return 0;
-			}
+		/* the app's mode and all its host rules */
+		app_rule *a = pol_app_find(spec + 4);
+		if (a) {
+			app_remove((int)(a - g_pol.apps));
+			rc = 0;
+		} else {
+			snprintf(err, errl, "app not found");
 		}
-		snprintf(err, errl, "app not found");
-		return -1;
-	}
-	if (!strncmp(spec, "host:", 5)) {
-		char *colon = strchr(spec + 5, ':');
-		if (!colon) { snprintf(err, errl, "host:<pkg>:<id>"); return -1; }
+	} else if (!strncmp(spec, "host:", 5)) {
+		const char *colon = strrchr(spec + 5, ':');
 		char pkg[128];
+		if (!colon) {
+			snprintf(err, errl, "host:<pkg>:<id>");
+			return -1;
+		}
 		size_t l = (size_t)(colon - (spec + 5));
-		if (l >= sizeof pkg) l = sizeof pkg - 1;
+		if (l >= sizeof pkg)
+			l = sizeof pkg - 1;
 		memcpy(pkg, spec + 5, l);
 		pkg[l] = 0;
-		uint32_t id = (uint32_t)strtoul(colon + 1, NULL, 10);
-		for (int i = 0; i < g_pol.n_apps; i++) {
-			if (strcmp(g_pol.apps[i].pkg, pkg))
-				continue;
-			for (int h = 0; h < g_pol.apps[i].nhosts; h++) {
-				if (g_pol.apps[i].hosts[h].rule_id == id) {
-					g_pol.apps[i].hosts[h] =
-						g_pol.apps[i].hosts[g_pol.apps[i].nhosts - 1];
-					g_pol.apps[i].nhosts--;
-					pol_apply_bpf();
-					return 0;
-				}
-			}
-		}
-		snprintf(err, errl, "rule not found");
-		return -1;
-	}
-	if (!strncmp(spec, "ip:", 3)) {
+		rc = del_host_by_id((uint32_t)strtoul(colon + 1, NULL, 10), pkg);
+		if (rc)
+			snprintf(err, errl, "rule not found");
+	} else if (!strncmp(spec, "ip:", 3)) {
+		rc = del_ip_by_id((uint32_t)strtoul(spec + 3, NULL, 10));
+		if (rc)
+			snprintf(err, errl, "rule not found");
+	} else if (!strncmp(spec, "id:", 3)) {
 		uint32_t id = (uint32_t)strtoul(spec + 3, NULL, 10);
-		for (int i = 0; i < g_pol.n_ipr; i++) {
-			if (g_pol.ipr[i].rule_id == id) {
-				g_pol.ipr[i] = g_pol.ipr[g_pol.n_ipr - 1];
-				g_pol.n_ipr--;
-				pol_apply_bpf();
-				return 0;
-			}
-		}
-		snprintf(err, errl, "rule not found");
-		return -1;
+		rc = del_host_by_id(id, NULL);
+		if (rc)
+			rc = del_ip_by_id(id);
+		if (rc)
+			snprintf(err, errl, "rule not found");
+	} else {
+		snprintf(err, errl, "bad spec");
 	}
-	snprintf(err, errl, "bad spec");
-	return -1;
+	if (rc == 0) {
+		g_dirty = 1;
+		pol_apply_bpf();
+	}
+	return rc;
 }
 
+/* window rules: drop when their time is up */
 void pol_sweep(void)
 {
 	long long now = now_ms();
 	int ch = 0;
-	for (int i = 0; i < g_pol.n_apps; i++) {
+	for (int i = g_pol.n_apps - 1; i >= 0; i--) {
 		app_rule *a = &g_pol.apps[i];
 		for (int h = a->nhosts - 1; h >= 0; h--) {
 			if (a->hosts[h].expires_ms && a->hosts[h].expires_ms < now) {
@@ -767,6 +1148,8 @@ void pol_sweep(void)
 				ch = 1;
 			}
 		}
+		if (!a->nhosts && !a->has_def && !a->label[0])
+			app_remove(i);
 	}
 	for (int i = g_pol.n_ipr - 1; i >= 0; i--) {
 		if (g_pol.ipr[i].expires_ms && g_pol.ipr[i].expires_ms < now) {
@@ -775,7 +1158,7 @@ void pol_sweep(void)
 			ch = 1;
 		}
 	}
-	pol_sweep_learn();
+	plane_sweep();
 	if (ch) {
 		g_dirty = 1;
 		pol_apply_bpf();

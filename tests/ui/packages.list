@@ -1,0 +1,9 @@
+android 1000 0 /data/system platform:privapp:targetSdkVersion=36 1065,3002 0 36 1 @system
+com.android.settings 1000 0 /data/user_de/0/com.android.settings platform:privapp:targetSdkVersion=36 1065,3002 0 36 1 @system
+com.android.phone 1001 0 /data/user_de/0/com.android.phone platform:privapp:targetSdkVersion=36 3002 0 36 1 @system
+org.example.browser 10120 0 /data/user/0/org.example.browser default:targetSdkVersion=34 3003 0 1 1 @null
+com.example.weather 10121 0 /data/user/0/com.example.weather default:targetSdkVersion=34 3003 0 1 1 @null
+com.example.chat 10122 0 /data/user/0/com.example.chat default:targetSdkVersion=34 3003 0 1 1 @null
+com.example.notes 10123 0 /data/user/0/com.example.notes default:targetSdkVersion=34 3003 0 1 1 @null
+com.example.bank 10124 0 /data/user/0/com.example.bank default:targetSdkVersion=34 3003 0 1 1 @null
+com.example.camera 10125 0 /data/user/0/com.example.camera default:targetSdkVersion=34 3003 0 1 1 @null

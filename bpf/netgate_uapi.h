@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * netgate-ksu shared ABI between bpf/netgate.bpf.c and netgated daemon.
- * Keep in sync; loader validates sizes against the ELF's map definitions.
+ * netgate-ksu shared ABI between the BPF objects (bpf/netgate*.bpf.c) and the
+ * netgated daemon. Keep in sync; both BPF objects include
+ * netgate_maps.h, which derives every map size from the structs below.
  */
 #ifndef _NETGATE_UAPI_H
 #define _NETGATE_UAPI_H
@@ -17,12 +18,16 @@
 #define NG_GATE4      0x0100007fu /* 127.0.0.1 in network byte order  */
 #define NG_GATE_PORT  53u         /* gate listens on loopback :53     */
 
+#define NG_FIRST_APP_UID 10000u   /* default_allow applies to apps only */
+
 enum ng_mode { NG_MODE_MONITOR = 0, NG_MODE_ENFORCE = 1 };
 
 enum ng_action {
-	NG_ACT_ALLOW = 1,   /* policy allows this flow            */
-	NG_ACT_DENY  = 2,   /* explicit deny                      */
-	NG_ACT_REDIR = 3,   /* DNS redirected to gate             */
+	NG_ACT_ALLOW = 1,   /* policy allows this flow                      */
+	NG_ACT_DENY  = 2,   /* explicit deny                                */
+	NG_ACT_REDIR = 3,   /* DNS redirected to gate                       */
+	NG_ACT_KILL  = 4,   /* uid_action only: app has no network at all,  */
+	                    /* checked before any per-destination verdict   */
 };
 
 enum ng_evt_reason {
@@ -31,13 +36,24 @@ enum ng_evt_reason {
 	NG_EV_REDIR   = 3,  /* DNS/TLS-DNS redirect to gate       */
 	NG_EV_EXEMPT  = 4,  /* gate's own / exempt socket         */
 	NG_EV_MONITOR = 5,  /* monitor mode pass-through          */
+	NG_EV_DNSQ    = 6,  /* userspace only: gate saw a query   */
+};
+
+/* ng_event.sub for NG_EV_DNSQ: what the gate did with the query */
+enum ng_dns_verdict {
+	NG_DNS_LEARN  = 1,  /* answered + IPs opened by an allow rule   */
+	NG_DNS_OPEN   = 2,  /* answered, nothing opened (dns_open)      */
+	NG_DNS_REFUSE = 3,  /* REFUSED (deny rule / kill / closed DNS)  */
+	NG_DNS_ASK    = 4,  /* held for a prompt                        */
+	NG_DNS_APP    = 5,  /* answered, app has full access            */
 };
 
 struct ng_flags {
 	__u32 mode;         /* enum ng_mode                       */
 	__u32 daemon_uid;   /* socket-cookie-exempt uids also see */
-	__u32 default_allow;/* 1 = allow-by-default (monitor-ish) */
-	__u32 pad;
+	__u32 default_allow;/* 1 = allow-by-default for app uids  */
+	__u32 sys_allow;    /* 1 = privileged uids (<10000) without
+	                     *     a rule are allowed ("system" mode) */
 };
 
 struct ng_key4 {
@@ -51,17 +67,35 @@ struct ng_key6 {
 	__u8  daddr[16];    /* network order                      */
 };
 
+/* CIDR ip rules live in LPM tries. The uid is part of the matched bits
+ * (always all 32 of them, an exact uid match), so prefixlen is 32 + the
+ * address prefix; address bits past the prefix are zero. */
+struct ng_lpm4 {
+	__u32 prefixlen;
+	__u32 uid;
+	__u8  daddr[4];     /* network order                      */
+};
+
+struct ng_lpm6 {
+	__u32 prefixlen;
+	__u32 uid;
+	__u8  daddr[16];    /* network order                      */
+};
+
+/* 16 bytes. expires_ns MUST stay 64-bit: it is compared against
+ * bpf_ktime_get_ns() (CLOCK_MONOTONIC), which exceeds u32 four seconds
+ * after boot (NETGATE_KSU_FINDINGS.md #3). Per-rule hit counters live in
+ * the separate `rhits` map so policy rebuilds never lose them. */
 struct ng_verdict {
 	__u8  action;       /* enum ng_action                     */
 	__u8  proto;        /* 0 = any, 6, 17                     */
 	__u16 dport;        /* host order, 0 = any                */
 	__u32 rule_id;      /* correlating event -> policy.json   */
-	__u32 expires_ns;   /* 0 = never                          */
-	__u32 hits;
+	__u64 expires_ns;   /* CLOCK_MONOTONIC deadline, 0 = never */
 };
 
 struct ng_uid_act {
-	__u8  action;       /* NG_ACT_ALLOW / NG_ACT_DENY (per-app default) */
+	__u8  action;       /* NG_ACT_ALLOW / NG_ACT_DENY / NG_ACT_KILL */
 	__u8  pad[3];
 	__u32 rule_id;
 };
@@ -75,7 +109,7 @@ struct ng_stats {
 
 struct ng_recent_key {
 	__u32 uid;
-	__u32 daddr;
+	__u32 daddr;        /* v4 address, or xor-fold of the v6 one */
 	__u16 dport;
 	__u8  proto;
 	__u8  fam;
@@ -83,13 +117,13 @@ struct ng_recent_key {
 
 struct ng_event {
 	__u64 ts_ns;
-	__u32 pid;          /* tgid                               */
+	__u32 pid;          /* tgid (0 = egress, no task context) */
 	__u32 uid;
 	__u32 cookie;
 	__u8  reason;       /* enum ng_evt_reason                 */
 	__u8  fam;          /* 4 | 6                              */
 	__u8  proto;        /* 6 | 17                             */
-	__u8  pad;
+	__u8  sub;          /* reason-specific (enum ng_dns_verdict) */
 	__u32 daddr4;       /* v4 (network order)                 */
 	__u8  daddr6[16];   /* v6                                 */
 	__u16 dport;        /* host order                         */
@@ -112,9 +146,16 @@ struct ng_port_owner {
 #define NG_MAP_POL4     "pol4"
 #define NG_MAP_POL6     "pol6"
 #define NG_MAP_UIDACT   "uid_action"
+#define NG_MAP_CIDR4    "cidr4"
+#define NG_MAP_CIDR6    "cidr6"
 #define NG_MAP_EXEMPT   "exempt"
 #define NG_MAP_RECENT   "recent"
 #define NG_MAP_STATS    "stats"
+#define NG_MAP_RHITS    "rhits"
 #define NG_MAP_EVT      "events"
+
+/* pinned socket-filter programs referenced by the DD chain (xt_bpf) */
+#define NG_XT4_PIN "/sys/fs/bpf/netgate/prog_ng_xt4"
+#define NG_XT6_PIN "/sys/fs/bpf/netgate/prog_ng_xt6"
 
 #endif /* _NETGATE_UAPI_H */

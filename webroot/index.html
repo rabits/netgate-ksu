@@ -15,9 +15,9 @@
 
 <nav>
   <button data-tab="status" class="on" title="Overall health and quick actions">Status</button>
-  <button data-tab="monitor" title="Who is trying to reach the network right now">Monitor</button>
+  <button data-tab="apps" title="Find an app, see everywhere it connects, allow or block it">Apps</button>
+  <button data-tab="monitor" title="Who is trying to reach the network right now; pending prompts">Monitor<span id="promptBadge" class="warn"></span></button>
   <button data-tab="rules" title="All allow/deny rules with hit statistics">Rules</button>
-  <button data-tab="apps" title="Per-application policy">Apps</button>
   <button data-tab="settings" title="Firewall configuration and module flags">Settings</button>
   <button data-tab="help" title="How to use this module">Help</button>
 </nav>
@@ -55,6 +55,12 @@
 </section>
 
 <section id="tab-monitor">
+  <div class="card" id="promptCard">
+    <div class="row"><div><b>Pending prompts</b>
+      <div class="hint">Apps in “Ask” mode wait here when they look up a new domain.</div></div>
+      <button id="btnPromptRefresh" class="sec mini">Refresh</button></div>
+    <div id="promptList" class="muted">none</div>
+  </div>
   <div class="card">
     <div class="row">
       <div class="seg">
@@ -66,18 +72,10 @@
         <button id="btnMonClear" class="sec" title="Forget displayed entries">Clear</button>
       </span>
     </div>
-    <div class="muted tip" id="monTip">Denied attempts appear instantly. Use “+ rule” to allow exactly that destination, or “allow app” to trust the whole application. Every rule gets hit statistics in the Rules tab.</div>
+    <div class="muted tip" id="monTip">Lookups and connection attempts as they happen. Tap an app name to open it in Apps, see everything it reached and allow what it needs.</div>
   </div>
   <div id="monList"></div>
   <div id="aggList"></div>
-  <div class="card" id="promptCard">
-    <div class="row"><div><b>Pending prompts</b>
-      <div class="hint">When the default is “ask”, connections hold here until you decide.</div></div>
-      <button id="btnPromptRefresh" class="sec">Refresh</button></div>
-    <div id="promptList" class="muted">none</div>
-  </div>
-  <div class="card"><div class="row"><div>Per-uid counters</div></div>
-    <div id="statsList" class="mono small"></div></div>
 </section>
 
 <section id="tab-rules">
@@ -96,11 +94,72 @@
 </section>
 
 <section id="tab-apps">
-  <div class="card">
-    <input id="appSearch" placeholder="filter packages…" autocomplete="off" title="Match package name or label"/>
-    <button id="btnRescan" class="sec" title="Re-read installed packages from the package manager">Rescan</button>
+  <div id="appsListView">
+    <div class="card">
+      <input id="appSearch" placeholder="search apps by name or package…" autocomplete="off"
+        title="Matches the app label, package name or uid:N"/>
+      <div class="row tight">
+        <div class="seg">
+          <button id="appFltSeen" class="on" title="Apps that used the network (have history)">Seen</button>
+          <button id="appFltRules" title="Apps with an explicit mode or rules">Configured</button>
+          <button id="appFltAll" title="Every installed package">All</button>
+        </div>
+        <button id="btnRescan" class="sec mini" title="Re-read installed packages">Rescan</button>
+      </div>
+    </div>
+    <div id="appList"></div>
   </div>
-  <div id="appList"></div>
+  <div id="appDetailView" class="hidden">
+    <div class="card">
+      <div class="row">
+        <button id="btnAppBack" class="sec" title="Back to the app list">‹ Apps</button>
+        <span class="muted small" id="appDetUid"></span>
+      </div>
+      <div class="apphead"><img id="appDetIcon" class="appicon big" alt=""/>
+        <div><b id="appDetLabel"></b><div class="muted small mono" id="appDetPkg"></div></div></div>
+      <div class="hint warn hidden" id="appShared"></div>
+    </div>
+    <div class="card">
+      <div><b>Network access for this app</b>
+        <div class="hint" id="appModeHint"></div></div>
+      <div class="seg wide" id="appModeSeg">
+        <button data-mode="default" title="Follow the global default (Settings)">Default</button>
+        <button data-mode="allow" title="Everything allowed; add Block rules for exceptions">Allow all</button>
+        <button data-mode="deny" title="Only destinations you allow below">Allow listed</button>
+        <button data-mode="ask" title="New domains are held until you answer a prompt">Ask</button>
+        <button data-mode="kill" title="No network at all; rules are ignored">Block all</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><div><b>Destinations</b> <span class="muted small" id="appDestCount"></span>
+        <div class="hint">Everything this app looked up or connected to, newest first. Domains
+        allowed here open the addresses the app resolves for them — for this app only.</div></div>
+        <button id="btnAppClearHist" class="mini sec" title="Forget this app's history">Clear</button></div>
+      <input id="appDestFilter" placeholder="filter destinations…" autocomplete="off"/>
+      <div id="appDests"></div>
+    </div>
+    <div class="card">
+      <div class="row"><div><b>Rules</b>
+        <div class="hint">Domain rules match the name and its subdomains; <code>=name</code> matches exactly.</div></div></div>
+      <div id="appRules"></div>
+      <div class="addrule">
+        <input id="appRuleDst" placeholder="example.com, =api.example.com or 1.2.3.4" autocomplete="off"/>
+        <button id="btnAppRuleAllow" class="mini ok" title="Allow this domain / address for the app">Allow</button>
+        <button id="btnAppRuleDeny" class="mini err" title="Block this domain / address for the app">Block</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row"><div><b>Open addresses</b> <span class="muted small" id="appLearnCount"></span>
+        <div class="hint">Addresses currently opened for this app by its allowed domains. They
+        refresh on every lookup and close when the rule is removed or disabled.</div></div></div>
+      <div id="appLearned" class="mono small"></div>
+    </div>
+    <div class="card">
+      <div class="row"><div><b>Recent activity</b></div>
+        <button id="btnAppEvents" class="mini sec">Load</button></div>
+      <div id="appEvents"></div>
+    </div>
+  </div>
 </section>
 
 <section id="tab-settings">
@@ -120,8 +179,14 @@
       Allow DNS to the local gate by default (recommended)</label></div>
 
     <div class="row"><div><b>Prompt hold timeout (ms)</b>
-      <div class="hint">How long “ask” connections wait for your decision before being denied.</div></div>
+      <div class="hint">How long an “ask” lookup waits for your decision.</div></div>
       <input id="inTimeout" size="7"/></div>
+    <div class="row"><label class="small"><input type="checkbox" id="inTimeoutAllow"/>
+      Answer the lookup when a prompt times out (no rule is created)</label></div>
+    <div class="row"><div><b>Keep allowed addresses open (s)</b>
+      <div class="hint">Minimum lifetime of an address opened by an allowed domain. DNS TTLs are
+      often 60 s; long-lived connections need longer.</div></div>
+      <input id="inLearnFloor" size="7"/></div>
     <button id="btnSaveCfg" title="Write policy.json and apply immediately">Save + apply</button>
   </div>
 
@@ -160,28 +225,37 @@
 
     <h3>First steps from “deny all”</h3>
     <ol>
-      <li>Open <b>Monitor → Aggregate</b> and just use the phone for a few minutes.
-      Each app row shows what it keeps trying to reach.</li>
-      <li>Tap <b>+ rule</b> on a destination you trust — the rule is created, applied and
-      counted immediately. Start with account/sign-in hosts of apps you want to use.</li>
-      <li>For an app you fully trust, choose <b>allow app</b> (its per-app default becomes allow;
-      you can still add deny carve-outs like analytics hosts).</li>
-      <li>Check the <b>Rules</b> tab: “hits / last” tells you which rules actually work;
-      disable a rule to test, delete it when done. Use <b>Export</b> as backup before experiments.</li>
+      <li>Use the phone for a few minutes, then open <b>Apps</b>. The “Seen” list shows every
+      app that tried to reach the network, newest first.</li>
+      <li>Tap an app: <b>Destinations</b> lists every name it looked up and every address it
+      connected to, with what currently decides it (“blocked (no rule)”, “allowed by r12”).</li>
+      <li>Tap <b>Allow…</b> on a destination: allow exactly that name, the whole domain, or for
+      one hour. The rule works at once — addresses the app already looked up are opened
+      immediately, new lookups open their answers for this app only.</li>
+      <li>For an app you fully trust choose <b>Allow all</b>; <b>Block all</b> cuts it off
+      completely, even existing connections. <b>Ask</b> holds each new domain as a prompt
+      (Monitor tab).</li>
+      <li>The <b>Rules</b> tab lists everything with hit counters; disable a rule to test it,
+      and use <b>Export</b> as a backup before experiments.</li>
     </ol>
 
     <h3>Rule kinds</h3>
     <table>
-      <tr><td><b>host</b></td><td>Domain (suffix match, <code>=exact</code> prefix for exact).
-      The DNS gate resolves it and installs a short-lived IP allow for the requesting app.
-      Covers apps using DoH too (their DNS is redirected to the gate).</td></tr>
-      <tr><td><b>ip</b></td><td>Literal destination IP/CIDR with optional proto/port.
-      For NTP, push servers, LAN boxes — anything without DNS.</td></tr>
-      <tr><td><b>app default</b></td><td>allow / deny / ask for a whole package.
-      Deny = kill switch even if other rules match.</td></tr>
-      <tr><td><b>window / once</b></td><td>Rule lifetime: until a timestamp, after N hits
-      (e.g. once_hits=1 for a one-time update), or forever.</td></tr>
+      <tr><td><b>domain</b></td><td><code>example.com</code> matches the name and all its
+      subdomains, <code>=api.example.com</code> only that name. Allow rules open the addresses
+      the DNS gate hands to that app (kept open at least “Keep allowed addresses open”, and
+      refreshed on every lookup). Block rules make the lookup fail.</td></tr>
+      <tr><td><b>address</b></td><td>Literal IP or network (<code>203.0.113.0/24</code>,
+      <code>2001:db8::/48</code>), optional protocol/port — for apps that connect without DNS
+      (push servers, NTP, LAN boxes). An exact address beats a network; among networks the
+      longest prefix wins.</td></tr>
+      <tr><td><b>app mode</b></td><td><i>Allow all</i>, <i>Allow listed</i> (only rules),
+      <i>Ask</i>, <i>Block all</i> (kill switch, rules ignored), or <i>Default</i> (the global
+      setting). Rules always win over the mode, except Block all.</td></tr>
+      <tr><td><b>lifetime</b></td><td>forever, for a time, or a hit budget (N connections).</td></tr>
     </table>
+    <p class="small">Most specific wins: an app's own rules beat the “System services” bucket,
+    exact names beat domains, longer domains beat shorter, block beats allow on a tie.</p>
 
     <h3>Module flags (Settings tab)</h3>
     <ul>

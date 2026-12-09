@@ -22,8 +22,8 @@ def walk():
         for n in names:
             p = Path(dirpath) / n
             r = p.relative_to(OUT)
-            if str(r) == ZIP.name:
-                continue
+            if str(r) == ZIP.name or r.parts[0] == "tests":
+                continue           # test helpers never ship in the module
             files.append(r)
     return sorted(files)
 

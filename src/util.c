@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 — util.c: strings, files, logging, IPs */
 #include "ng.h"
 
+#include <arpa/inet.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,65 +216,23 @@ int str2ip4(const char *s, uint32_t *raw_net)
 	return 0;
 }
 
-static int hexn(char c)
-{
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
-}
-
+/* "2001:db8::1", optionally bracketed. inet_pton: the hand-rolled parser
+ * lost the "::" gap after a group ("2001:db8::1" -> error). */
 int str2ip6(const char *s, uint8_t a[16])
 {
-	int parts[8], np = 0, gap = -1, i = 0;
-	const char *p = s;
-	if (p[0] == '[') p++;
-	memset(a, 0, 16);
-	while (*p && np < 8) {
-		if (p[0] == ':' && p[1] == ':') {
-			if (gap >= 0)
-				return -1;
-			gap = np;
-			p += 2;
-			if (!*p)
-				break;
-			continue;
-		}
-		if (*p == ':') { p++; continue; }
-		int v = 0, digs = 0;
-		while (hexn(*p) >= 0 && digs < 4)
-			v = v * 16 + hexn(*p++), digs++;
-		if (!digs)
-			return -1;
-		if (*p == '.')
-			return -1; /* v4-mapped suffix unsupported */
-		parts[np++] = v;
-		if (*p == ':')
-			p++;
-		else if (*p)
-			return -1;
+	char b[INET6_ADDRSTRLEN + 2];
+	size_t n = strlen(s);
+	if (n && s[0] == '[') {
+		s++;
+		n--;
+		if (n && s[n - 1] == ']')
+			n--;
 	}
-	if (gap < 0) {
-		if (np != 8)
-			return -1;
-		for (i = 0; i < 8; i++) {
-			a[i * 2] = parts[i] >> 8;
-			a[i * 2 + 1] = parts[i] & 0xff;
-		}
-		return 0;
-	}
-	/* expand zero run */
-	int head = gap, tail = np - gap, filled = 8 - np;
-	uint16_t full[8] = {0};
-	for (i = 0; i < head; i++)
-		full[i] = parts[i];
-	for (i = 0; i < tail; i++)
-		full[i + head + filled] = parts[head + i];
-	for (i = 0; i < 8; i++) {
-		a[i * 2] = full[i] >> 8;
-		a[i * 2 + 1] = full[i] & 0xff;
-	}
-	return 0;
+	if (!n || n >= sizeof b)
+		return -1;
+	memcpy(b, s, n);
+	b[n] = 0;
+	return inet_pton(AF_INET6, b, a) == 1 ? 0 : -1;
 }
 
 /* run_sh_out: fork/exec /system/bin/sh -c <cmd> with a scrubbed child:

@@ -122,3 +122,38 @@ button.danger:active { background: rgba(229,72,77,.15); }
 table.hex { border-collapse: collapse; font-family: monospace; font-size: 11px; margin-top: 6px; }
 table.hex th { text-align: left; color: var(--muted); font-weight: 400; }
 table.hex td { padding: 1px 6px; white-space: pre; }
+
+/* ---- v3: Apps tab ---- */
+.hidden { display: none !important; }
+.warn { color: var(--warn); }
+.grow { flex: 1; min-width: 0; }
+.ell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.approw { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.approw .row { border-bottom: none; padding: 0; }
+.appicon { width: 36px; height: 36px; border-radius: 9px; flex: none; object-fit: contain; }
+.appicon.ph { display: inline-flex; align-items: center; justify-content: center; background: #101725; border: 1px solid var(--line); color: var(--muted); }
+.appicon.big { width: 48px; height: 48px; }
+.apphead { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+.seg.wide { display: flex; width: 100%; margin-top: 8px; }
+.seg.wide button { flex: 1; padding: 8px 2px; font-size: .72rem; }
+.dest { border-bottom: 1px solid var(--line); padding: 5px 0; }
+.dest:last-child { border-bottom: none; }
+.dest .row { padding: 1px 0; }
+#appDestFilter { margin: 6px 0; }
+.addrule { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+.addrule input { flex: 1; }
+.addrule .mini { margin-left: 0; }
+.col { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.col button small { color: #cdd6e0; }
+a.applink { color: var(--text); font-weight: 600; cursor: pointer; text-decoration: none; }
+a.applink.muted { color: var(--muted); font-weight: 400; }
+.prompt { border-bottom: 1px solid var(--line); padding: 6px 0; }
+.prompt:last-child { border-bottom: none; }
+.prompt .mini { margin-left: 0; }
+.evrow { padding: 6px 12px; }
+nav button { position: relative; }
+#promptBadge { font-weight: 700; }
+.nowrap { white-space: nowrap; }
+.mini { white-space: nowrap; }
+.rule .acts { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+#appRules .row { align-items: center; }

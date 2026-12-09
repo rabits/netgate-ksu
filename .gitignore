@@ -1,1 +1,5 @@
 /out
+/tests/device/out
+/tests/ui/out
+/tests/unit/out
+__pycache__

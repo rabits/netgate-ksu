@@ -18,7 +18,10 @@ app connect/sendto/egress
                                      src-port→uid attribution         [BPF #2]
 netfilter OUTPUT
   ├─ DD anchor (jump, inserted before netd chains, re-inserted by watchdog)
-  └─ DD chain: lo | established | mark | sys rules | DROP              [net]
+  └─ DD chain: lo | killed apps DROP | established | plumbing (dhcp,
+     ntp, root DNS) | ip deny rows | -m bpf (pinned ng_xt4/6: the same
+     policy maps as the hooks) ACCEPT | DROP                          [net]
+     (no xt_bpf: per-rule ACCEPT rows + allowed apps by owner instead)
 netgated (this module's daemon)
   ├─ DNS gate on 127.0.0.1/:1:53 (udp+tcp): per-query policy, learning,
   │  upstream forwarding (exempt via socket cookie)
@@ -34,6 +37,71 @@ netgated (this module's daemon)
 
 Anything the BPF layers don't explicitly allow dies at `DD -j DROP` or the
 egress return-0. Modem-side stacks (IMS/OMA-DM) never traverse the HLOS.
+
+## Policy model
+
+Every app has a **mode** and a list of **destinations** (rules):
+
+| Mode | Meaning |
+|---|---|
+| default (listed only) | only its rules open anything; the global default (deny) applies elsewhere |
+| allow | everything except explicit blocks |
+| ask | names are held at the DNS gate and prompted |
+| kill | no network at all — rules ignored, established flows cut |
+
+A destination is a host (`=api.example.com` exact, `example.com` = the name
+and its subdomains), an address (`203.0.113.5`) or a subnet
+(`203.0.113.0/24`, `2001:db8::/48`), optionally with proto/port and a
+lifetime. Shared-uid packages are one app to the kernel (the UI warns).
+"system" is the bucket for every uid below 10000: listed-only by default,
+it takes host rules and allow/deny modes (address rules need a concrete uid).
+
+Decision order, identical in every hook and in the xt_bpf match
+(`ng_policy()` in `bpf/netgate_common.h`):
+
+```
+kill mode -> deny
+pol[uid, ip]      exact address rows of the app (ip rules + learned answers)
+cidr[uid, ip]     the app's subnets, longest prefix wins (LPM trie)
+pol[ANY, ip]      uid-wildcard rows (ip rules without an app, gate upstreams:53)
+cidr[ANY, ip]     uid-wildcard subnets
+app mode          allow / deny
+global default    apps: policy default; uid < 10000: "system" bucket mode
+```
+
+**Host rules work through the DNS gate.** Every lookup is redirected to the
+gate; when an allow rule picks the queried name *for that app*, the answer's
+addresses become exact `pol[uid, ip]` rows tagged with the rule id
+(lifetime = max(TTL, `learn_floor_s`, default 1 h), renewed by every
+lookup). Nothing else is opened: an answered lookup with no rule
+(`dns_open_default`) opens no address. Adding or re-enabling a host rule
+**applies it retroactively** to names the app already resolved (gate cache +
+history), so apps that cache DNS work at once; the reply says how many
+addresses it opened. Disabling or deleting the rule revokes its rows, and
+the egress program cuts flows that were open. A more specific rule keeps its
+names (`=ads.example.com deny` stays closed under `example.com allow`).
+
+Policy edits rewrite the maps in place (`pol_apply_bpf()`): changed keys are
+overwritten one element at a time and only stale keys are deleted, so an
+edit never leaves an instant in which allowed apps lose their rows.
+
+## WebUI: allowing an app to reach a server
+
+1. **Apps** tab → search the app (labels and icons come from the manager) →
+   open it. The list shows apps seen on the network, apps with rules, or all
+   packages; "System services" aggregates every uid below 10000.
+2. **Destinations** lists every name and address the app contacted or
+   resolved (persistent history: first/last seen, allowed/blocked counts,
+   last address, the rule that covers it).
+3. Press **Allow** on a row: exactly this host, the whole domain (and
+   subdomains), the host and its subdomains, or 1 hour; for a bare address:
+   this address, its network (/24 or /64), or 1 hour. **Block** adds an
+   exact deny.
+4. Or switch the app's **mode** (listed only / allow everything / ask /
+   no network).
+5. **Open addresses** shows what the app's rules opened right now;
+   **Recent activity** the live events of this app. Monitor prompts and the
+   event details link to the same page.
 
 ## Airplane persistence
 
@@ -70,9 +138,9 @@ mode: boot completes airplane-ON); user actions are still adopted and persisted.
 
 ## Rule statistics
 
-Verdict entries in `map_pol4/6` carry per-rule hit counters that the hooks
-increment in-kernel; the daemon folds them into the userspace policy every
-5 s (delta-tracking, adopting pre-restart totals). Host-rule hits are also
+The hooks count decisions per rule id in `map_rhits` (separate from the
+policy rows, so rebuilds never lose them); the daemon folds them into the
+userspace policy every 5 s (delta-tracking, adopting pre-restart totals). Host-rule hits are also
 counted at the DNS gate the moment a covered name is resolved — that is the
 rule's actual job, and later connects may legitimately attribute to learned
 entries. The monitor's **ⓘ details** modal shows the raw packet sample for
@@ -117,6 +185,45 @@ The device comes back boot-in-airplane, protected by default.
 `build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...` and the unpacked ROM
 (`ROM_NETD=...` env to override the source netd path).
 
+Changing `upstream_dns` (Settings, `rules.import`, `reload`, factory reset)
+reopens only the upstream sockets — the gate keeps listening, lookups in
+flight are re-sent to the new servers and the answer cache is dropped.
+
+`netgated detach` (also run by `uninstall.sh`) removes the DD chains, every
+cgroup program named `netgate` (found through the kernel, so it also cleans
+sets left by a crashed daemon) and the pins under `/sys/fs/bpf/netgate`.
+On start the daemon detaches stale sets the same way after attaching its own.
+
+## Tests
+
+| Suite | Runs on | Command |
+|---|---|---|
+| unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, API replies (validated as JSON), ASan+UBSan |
+| WebUI | build host | `python3 tests/ui/preview.py check` — real `app.js` against a seeded backend (`tests/ui/uiserve.c`) in headless Chromium; screenshots in `tests/ui/out`. `serve` instead of `check` for a browsable preview |
+| device | phone + ESP32 probe | `python3 tests/device/run_tests.py [--stage manual\|installed]` |
+
+The device suite drives the ESP32 from `firewalls/wifi-firewall-probe`
+(`/dev/ttyUSB0`, console commands only — nothing is saved on the board): it
+brings up a throwaway WPA2 AP whose DNS answers every name with
+192.168.4.1 and whose TCP/UDP responders echo a marker, joins the phone to
+it and probes from chosen uids with `tests/device/ngprobe` (static aarch64:
+socket as root, then setuid to the app uid). Results map to layers: `EPERM
+connect` = cgroup hook, `TIMEOUT` = DD/egress drop, `EPERM send` = a packet
+of an open UDP flow dropped on egress, `OK` = reached the ESP32.
+
+* `--stage manual` (module not installed): runs a private daemon from
+  `/data/local/tmp/ngtest`, then crash/restart (fail-closed, stale-set
+  detach) and full detach; removes everything afterwards.
+* `--stage installed`: checks the boot pipeline (daemon up, patched netd
+  running, bind-pins), exports the policy, imports a test policy (monitor
+  for the baselines, then enforce), runs the same suite and restores the
+  exported policy.
+
+Android 15 owner-match (`BACKGROUND_MATCH`) drops traffic of background app
+uids that are not on its allowlist before our rules matter, so the suite
+picks test uids from `dumpsys connectivity trafficcontroller` instead of
+assuming any app uid can reach the network.
+
 ## Device smoke checklist (adb, runtime root)
 
 ```sh
@@ -127,6 +234,10 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 ```
 
 ## Known coverage limits (v1)
+
+* A subnet row whose proto/port does not match ends its scope: the LPM trie
+  returns one entry, so a /24 with port 443 does not fall back to a /16
+  without port for the same app. Exact rows behave the same per address.
 
 * Kernel-originated traffic without a socket (e.g. some IPv6 ND) is covered
   only by the `DD` sys-rules, not by eBPF.

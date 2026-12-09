@@ -1,0 +1,294 @@
+/* test_bpf.c — runs the BPF-side policy (bpf/netgate_common.h) on the
+ * host: the helper pointers are pointed at an in-memory map emulation, so
+ * ng_policy(), rule counters and event throttling are checked exactly as
+ * compiled into the hooks. */
+#define NG_HOST_TEST
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include "netgate_common.h"
+
+static int fails, checks;
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; \
+	printf("  FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
+	printf("\n"); } } while (0)
+
+typedef struct { struct bpf_map_def *def; u8 *k, *v; u32 n; } hmap;
+static hmap hm[24];
+static int nhm;
+static u64 fake_now = 1000000000000ULL;
+
+static hmap *hm_of(void *def)
+{
+	for (int i = 0; i < nhm; i++)
+		if (hm[i].def == def)
+			return &hm[i];
+	hm[nhm].def = def;
+	return &hm[nhm++];
+}
+
+/* first `bits` bits equal, most significant bit of each byte first */
+static int bits_eq(const u8 *a, const u8 *b, u32 bits)
+{
+	u32 full = bits / 8, rem = bits % 8;
+	if (memcmp(a, b, full))
+		return 0;
+	u8 m = (u8)(0xff << (8 - rem));
+	return !rem || (a[full] & m) == (b[full] & m);
+}
+
+static void *h_exact(hmap *m, const void *key)
+{
+	struct bpf_map_def *d = m->def;
+	for (u32 i = 0; i < m->n; i++)
+		if (!memcmp(m->k + i * d->key_size, key, d->key_size))
+			return m->v + i * d->value_size;
+	return NULL;
+}
+
+static void *h_lookup(void *map, const void *key)
+{
+	hmap *m = hm_of(map);
+	struct bpf_map_def *d = m->def;
+	if (d->type == BPF_MAP_TYPE_LPM_TRIE) {   /* longest stored prefix */
+		u32 want = *(const u32 *)key, best_len = 0;
+		void *best = NULL;
+		for (u32 i = 0; i < m->n; i++) {
+			const u8 *k = m->k + i * d->key_size;
+			u32 len = *(const u32 *)k;
+			if (len <= want && bits_eq(k + 4, (const u8 *)key + 4, len) &&
+			    (!best || len >= best_len)) {
+				best = m->v + i * d->value_size;
+				best_len = len;
+			}
+		}
+		return best;
+	}
+	for (u32 i = 0; i < m->n; i++)
+		if (!memcmp(m->k + i * d->key_size, key, d->key_size))
+			return m->v + i * d->value_size;
+	return NULL;
+}
+
+static long h_update(void *map, const void *key, const void *val, u64 fl)
+{
+	hmap *m = hm_of(map);
+	struct bpf_map_def *d = m->def;
+	void *p = h_exact(m, key);   /* update replaces the same key only */
+	if (p) {
+		if (fl == BPF_NOEXIST)
+			return -17;
+		memcpy(p, val, d->value_size);
+		return 0;
+	}
+	m->k = realloc(m->k, (m->n + 1) * d->key_size);
+	m->v = realloc(m->v, (m->n + 1) * d->value_size);
+	memcpy(m->k + m->n * d->key_size, key, d->key_size);
+	memcpy(m->v + m->n * d->value_size, val, d->value_size);
+	m->n++;
+	return 0;
+}
+
+static u64 h_ktime(void) { return fake_now; }
+static u64 h_pid(void) { return 4242ULL << 32; }
+static long h_comm(void *b, u32 l) { strncpy(b, "tester", l); return 0; }
+
+static void reset(void)
+{
+	for (int i = 0; i < nhm; i++) {
+		free(hm[i].k);
+		free(hm[i].v);
+	}
+	nhm = 0;
+	memset(hm, 0, sizeof hm);
+}
+
+static u32 ip4(const char *s)
+{
+	u32 a;
+	inet_pton(AF_INET, s, &a);
+	return a;
+}
+
+static void put4(u32 uid, const char *ip, u8 act, u8 proto, u16 port, u32 rule, u64 exp)
+{
+	struct ng_key4 k = { .uid = uid, .daddr = ip4(ip) };
+	struct ng_verdict v = { .action = act, .proto = proto, .dport = port,
+	                        .rule_id = rule, .expires_ns = exp };
+	h_update(&pol4, &k, &v, 0);
+}
+
+static void put_ua(u32 uid, u8 act, u32 rule)
+{
+	struct ng_uid_act a = { .action = act, .rule_id = rule };
+	h_update(&uid_action, &uid, &a, 0);
+}
+
+static int pol4q(u32 uid, const char *ip, u32 proto, u32 port, struct ng_flags *f,
+                 u32 *rule)
+{
+	u32 a = ip4(ip);
+	return ng_policy(uid, 4, &a, proto, port, fake_now, f, rule);
+}
+
+int main(void)
+{
+	map_lookup_ptr = h_lookup;
+	map_update = h_update;
+	ktime_ns = h_ktime;
+	cur_pid_tgid = h_pid;
+	cur_comm = h_comm;
+
+	struct ng_flags f = { .mode = NG_MODE_ENFORCE };
+	u32 rule;
+
+	printf("[ng_policy]\n");
+	put_ua(10001, NG_ACT_KILL, 0);
+	put4(10001, "1.1.1.1", NG_ACT_ALLOW, 0, 0, 5, 0);
+	CHECK(pol4q(10001, "1.1.1.1", 6, 443, &f, &rule) == 0, "kill beats an allow row");
+
+	put_ua(10002, NG_ACT_DENY, 0);
+	put4(10002, "2.2.2.2", NG_ACT_ALLOW, 0, 0, 9, 0);
+	CHECK(pol4q(10002, "2.2.2.2", 6, 443, &f, &rule) == 1 && rule == 9,
+	      "uid row beats app mode deny");
+	CHECK(pol4q(10002, "2.2.2.3", 6, 443, &f, &rule) == 0, "app mode deny elsewhere");
+
+	put4(10003, "3.3.3.3", NG_ACT_DENY, 0, 0, 11, 0);
+	put4(NG_UID_ANY, "3.3.3.3", NG_ACT_ALLOW, 0, 0, 12, 0);
+	CHECK(pol4q(10003, "3.3.3.3", 6, 80, &f, &rule) == 0 && rule == 11,
+	      "uid deny row beats wildcard allow");
+	CHECK(pol4q(10009, "3.3.3.3", 6, 80, &f, &rule) == 1 && rule == 12,
+	      "wildcard row for others");
+
+	put4(NG_UID_ANY, "9.9.9.9", NG_ACT_ALLOW, 0, 53, 0, 0);
+	CHECK(pol4q(10010, "9.9.9.9", 17, 53, &f, &rule) == 1, "upstream row: port 53");
+	CHECK(pol4q(10010, "9.9.9.9", 6, 443, &f, &rule) == 0, "upstream row: not 443 (DoH)");
+
+	put4(10011, "4.4.4.4", NG_ACT_ALLOW, 0, 0, 13, fake_now - 1);
+	CHECK(pol4q(10011, "4.4.4.4", 6, 443, &f, &rule) == 0, "expired row ignored");
+	put4(10011, "4.4.4.5", NG_ACT_ALLOW, 0, 0, 14, fake_now + 5000000000ULL);
+	CHECK(pol4q(10011, "4.4.4.5", 6, 443, &f, &rule) == 1, "live row with u64 expiry");
+	put4(10011, "4.4.4.6", NG_ACT_ALLOW, 6, 0, 15, 0);
+	CHECK(pol4q(10011, "4.4.4.6", 17, 443, &f, &rule) == 0, "proto mismatch");
+	CHECK(pol4q(10011, "4.4.4.6", 6, 443, &f, &rule) == 1, "proto match");
+
+	CHECK(pol4q(10012, "5.5.5.5", 6, 443, &f, &rule) == 0, "default deny for apps");
+	f.default_allow = 1;
+	CHECK(pol4q(10012, "5.5.5.5", 6, 443, &f, &rule) == 1, "default allow for apps");
+	CHECK(pol4q(1000, "5.5.5.5", 6, 443, &f, &rule) == -1,
+	      "default allow does not cover system uids");
+	f.sys_allow = 1;
+	CHECK(pol4q(1000, "5.5.5.5", 6, 443, &f, &rule) == 1, "system mode allow");
+	f.default_allow = f.sys_allow = 0;
+	put_ua(10013, NG_ACT_ALLOW, 0);
+	CHECK(pol4q(10013, "6.6.6.6", 6, 443, &f, &rule) == 1, "app mode allow");
+
+	{
+		struct ng_key6 k = { .uid = 10014 };
+		inet_pton(AF_INET6, "2001:db8::5", k.daddr);
+		struct ng_verdict v = { .action = NG_ACT_ALLOW, .rule_id = 21 };
+		h_update(&pol6, &k, &v, 0);
+		CHECK(ng_policy(10014, 6, k.daddr, 6, 443, fake_now, &f, &rule) == 1 &&
+		      rule == 21, "v6 row");
+		k.daddr[15] ^= 1;
+		CHECK(ng_policy(10014, 6, k.daddr, 6, 443, fake_now, &f, &rule) == 0,
+		      "other v6 address");
+	}
+
+	printf("[subnets]\n");
+	{
+		f.default_allow = f.sys_allow = 0;
+#define CIDR4(U, NET, PL, ACT, PROTO, PORT, RULE) do { \
+		struct ng_lpm4 c = { .prefixlen = 32 + (PL), .uid = (U) }; \
+		u32 n_ = ip4(NET); memcpy(c.daddr, &n_, 4); \
+		struct ng_verdict v_ = { .action = (ACT), .proto = (PROTO), .dport = (PORT), \
+		                         .rule_id = (RULE) }; \
+		h_update(&cidr4, &c, &v_, 0); } while (0)
+		CIDR4(10020, "10.20.0.0", 16, NG_ACT_ALLOW, 0, 0, 31);
+		CHECK(pol4q(10020, "10.20.7.9", 6, 443, &f, &rule) == 1 && rule == 31,
+		      "address inside the app's subnet allowed");
+		CHECK(pol4q(10020, "10.21.0.1", 6, 443, &f, &rule) == 0, "outside the subnet: default");
+		CHECK(pol4q(10021, "10.20.7.9", 6, 443, &f, &rule) == 0, "other uid not covered");
+		CIDR4(10020, "10.20.7.0", 24, NG_ACT_DENY, 0, 0, 32);
+		CHECK(pol4q(10020, "10.20.7.9", 6, 443, &f, &rule) == 0 && rule == 32,
+		      "longer prefix wins (/24 deny inside /16 allow)");
+		CHECK(pol4q(10020, "10.20.8.1", 6, 443, &f, &rule) == 1 && rule == 31,
+		      "rest of the /16 still allowed");
+		put4(10020, "10.20.7.7", NG_ACT_ALLOW, 0, 0, 33, 0);
+		CHECK(pol4q(10020, "10.20.7.7", 6, 443, &f, &rule) == 1 && rule == 33,
+		      "exact row beats the subnet");
+		CIDR4(NG_UID_ANY, "10.20.0.0", 16, NG_ACT_DENY, 0, 0, 34);
+		CHECK(pol4q(10020, "10.20.8.1", 6, 443, &f, &rule) == 1 && rule == 31,
+		      "app subnet beats a wildcard subnet");
+		CHECK(pol4q(10022, "10.20.8.1", 6, 443, &f, &rule) == 0 && rule == 34,
+		      "wildcard subnet for other apps");
+		put4(NG_UID_ANY, "10.30.0.5", NG_ACT_ALLOW, 0, 0, 35, 0);
+		CIDR4(10023, "10.30.0.0", 24, NG_ACT_DENY, 0, 0, 36);
+		CHECK(pol4q(10023, "10.30.0.5", 6, 443, &f, &rule) == 0 && rule == 36,
+		      "app subnet beats a wildcard exact row");
+		CIDR4(10024, "192.0.2.0", 24, NG_ACT_ALLOW, 6, 8443, 37);
+		CHECK(pol4q(10024, "192.0.2.9", 6, 8443, &f, &rule) == 1, "subnet with port: match");
+		CHECK(pol4q(10024, "192.0.2.9", 6, 443, &f, &rule) == 0, "subnet with port: other port");
+		CHECK(pol4q(10024, "192.0.2.9", 17, 8443, &f, &rule) == 0, "subnet with proto: other proto");
+		CIDR4(10025, "0.0.0.0", 0, NG_ACT_ALLOW, 0, 0, 38);
+		CHECK(pol4q(10025, "203.0.113.1", 6, 443, &f, &rule) == 1 && rule == 38, "/0 covers all");
+		put_ua(10026, NG_ACT_KILL, 0);
+		CIDR4(10026, "0.0.0.0", 0, NG_ACT_ALLOW, 0, 0, 39);
+		CHECK(pol4q(10026, "203.0.113.1", 6, 443, &f, &rule) == 0, "kill beats a subnet allow");
+
+		struct ng_lpm6 c6 = { .prefixlen = 32 + 48, .uid = 10027 };
+		inet_pton(AF_INET6, "2001:db8:aa::", c6.daddr);
+		struct ng_verdict v6 = { .action = NG_ACT_ALLOW, .rule_id = 40 };
+		h_update(&cidr6, &c6, &v6, 0);
+		u8 a6[16];
+		inet_pton(AF_INET6, "2001:db8:aa:5::1", a6);
+		CHECK(ng_policy(10027, 6, a6, 6, 443, fake_now, &f, &rule) == 1 && rule == 40,
+		      "v6 /48 covers an address inside");
+		inet_pton(AF_INET6, "2001:db8:ab::1", a6);
+		CHECK(ng_policy(10027, 6, a6, 6, 443, fake_now, &f, &rule) == 0, "v6 outside the /48");
+	}
+
+	printf("[counters + events]\n");
+	bump_rule(7);
+	bump_rule(7);
+	bump_rule(0);
+	u32 r7 = 7;
+	u64 *hits = h_lookup(&rhits, &r7);
+	CHECK(hits && *hits == 2, "rhits counts per rule");
+	bump_stats(10001, 0);
+	bump_stats(10001, 1);
+	struct ng_stats *st = h_lookup(&stats, &(u32){ 10001 });
+	CHECK(st && st->allowed == 1 && st->denied == 1, "stats per uid");
+
+	u32 a = ip4("7.7.7.7");
+	maybe_emit(10020, 4, &a, 6, 443, NG_EV_ALLOW, 3, fake_now, 1);
+	maybe_emit(10020, 4, &a, 6, 443, NG_EV_ALLOW, 3, fake_now + 1000000, 1);
+	u64 *wpos = h_lookup(&eq_wpos, &(u32){ 0 });
+	CHECK(!wpos, "eq_wpos must exist (ARRAY) before emitting");
+	{
+		u32 zk = 0;
+		u64 zero = 0;
+		h_update(&eq_wpos, &zk, &zero, 0);
+	}
+	fake_now += 10ULL * 1000000000ULL;
+	maybe_emit(10020, 4, &a, 6, 443, NG_EV_ALLOW, 3, fake_now, 1);
+	maybe_emit(10020, 4, &a, 6, 443, NG_EV_ALLOW, 3, fake_now + 1000000, 1);
+	wpos = h_lookup(&eq_wpos, &(u32){ 0 });
+	CHECK(wpos && *wpos == 1, "allow events throttled to one per 2 s (%llu)",
+	      wpos ? (unsigned long long)*wpos : 0ULL);
+	struct ng_event *ev = h_lookup(&eq, &(u32){ 0 });
+	CHECK(ev && ev->uid == 10020 && ev->pid == 4242 && ev->rule_id == 3 &&
+	      !strcmp(ev->comm, "tester"), "event content");
+	maybe_emit(10020, 4, &a, 6, 443, NG_EV_DENY, 0, fake_now + 300000000ULL, 1);
+	CHECK(*wpos == 2, "deny after 300 ms emitted");
+	u8 v6a[16] = { 0x20, 0x01, 0x0d, 0xb8 }, v6b[16] = { 0x20, 0x01, 0x0d, 0xb8 };
+	v6b[15] = 9;
+	maybe_emit(10020, 6, v6a, 6, 443, NG_EV_DENY, 0, fake_now + 400000000ULL, 1);
+	maybe_emit(10020, 6, v6b, 6, 443, NG_EV_DENY, 0, fake_now + 400000001ULL, 1);
+	CHECK(*wpos == 4, "v6 hosts in one /32 are distinct flows");
+
+	reset();
+	printf("%d checks, %d failed\n", checks, fails);
+	return fails ? 1 : 0;
+}

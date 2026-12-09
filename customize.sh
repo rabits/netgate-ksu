@@ -1,12 +1,12 @@
 #!/system/bin/sh
 # KernelSU module installer for netgate-ksu.
 
-ui_print "- NetGate Firewall v1.0.0"
+ui_print "- NetGate Firewall v2.0.0"
 
 for f in service.sh autostart.sh action.sh uninstall.sh \
   scripts/common.sh scripts/mount_netgate.sh scripts/unmount_netgate.sh \
   scripts/apply_netgate.sh scripts/restore_network.sh scripts/status.sh \
-  bin/netgated bpf/netgate.bpf.o config/policy.json config/module.conf \
+  bin/netgated bpf/netgate.bpf.o bpf/netgate_obs.bpf.o config/policy.json config/module.conf \
   config/unlock.conf webroot/index.html webroot/app.js webroot/style.css \
   webroot/config.json webroot/icon.svg; do
   if [ ! -f "$MODPATH/$f" ]; then
@@ -25,6 +25,23 @@ for f in common.sh mount_netgate.sh unmount_netgate.sh apply_netgate.sh \
 done
 set_perm "$MODPATH/bin/netgated" 0 0 0755
 set_perm "$MODPATH/bpf/netgate.bpf.o" 0 0 0644
+set_perm "$MODPATH/bpf/netgate_obs.bpf.o" 0 0 0644
+
+# The patched netd overlay is built from one exact stock binary. A netd
+# from another ROM build would be replaced by a mismatched one and break
+# networking, so the overlay is dropped unless the hashes agree.
+if [ -f "$MODPATH/system/bin/netd" ]; then
+  want=$(cat "$MODPATH/config/netd.stock.sha256" 2>/dev/null)
+  have=$(sha256sum /system/bin/netd 2>/dev/null | cut -d' ' -f1)
+  if [ -z "$want" ] || [ "$want" != "$have" ]; then
+    ui_print "! stock netd differs from the build input; netd overlay disabled"
+    ui_print "!   expected ${want:-<none>}"
+    ui_print "!   found    ${have:-<unreadable>}"
+    rm -f "$MODPATH/system/bin/netd"
+  else
+    set_perm "$MODPATH/system/bin/netd" 0 2000 0755 u:object_r:netd_exec:s0
+  fi
+fi
 
 ui_print "- netd overlay: $(ls -la "$MODPATH/system/bin/netd" >/dev/null 2>&1 && echo patched || echo absent)"
 ui_print "- GhostLock late-load runs autostart.sh when AUTO_START=1"
