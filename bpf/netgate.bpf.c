@@ -38,9 +38,10 @@ struct ng_addr_ctx {
 
 static __always_inline u32 port_of(u32 raw) { return (u32)my_htons((u16)raw); }
 
-/* connect/sendmsg decision. Returns 1 allow, 0 deny (-> EPERM). */
-static __always_inline int decide(u32 uid, u32 dport, u32 fam, u32 proto,
-                                  const void *daddr)
+/* connect/sendmsg decision. Returns 1 allow, 0 deny (-> EPERM). A refusal
+ * is counted on the socket's flow (allowed traffic is counted by egress). */
+static __always_inline int decide(void *ctx, u32 uid, u32 dport, u32 fam,
+                                  u32 proto, const void *daddr)
 {
 	u32 z = 0, rule = 0;
 	struct ng_flags *f = map_lookup(&flags, &z);
@@ -62,6 +63,9 @@ static __always_inline int decide(u32 uid, u32 dport, u32 fam, u32 proto,
 	}
 	bump_stats(uid, allow);
 	maybe_emit(uid, fam, daddr, proto, dport, reason, rule, now, 1);
+	if (!allow)
+		flow_acct(sock_cookie(ctx), uid, fam, daddr, proto, dport, 0, 0,
+		          NG_FL_REFUSED, NG_FV_DENY, rule, now);
 	return allow;
 }
 
@@ -121,7 +125,7 @@ static __always_inline int hook4(struct ng_addr_ctx *ctx, u32 proto)
 		ctx->user_port = my_htons(NG_GATE_PORT);
 		return 1;
 	}
-	return decide(uid, dp, 4, proto, &ip);
+	return decide(ctx, uid, dp, 4, proto, &ip);
 }
 
 static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
@@ -164,7 +168,7 @@ static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
 		ctx->user_port = my_htons(NG_GATE_PORT);
 		return 1;
 	}
-	return decide(uid, dp, 6, proto, ip6);
+	return decide(ctx, uid, dp, 6, proto, ip6);
 }
 
 SEC("cgroup/connect4")

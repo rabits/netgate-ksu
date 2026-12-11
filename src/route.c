@@ -437,6 +437,17 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		if (limit <= 0 || limit > NG_EVT_RING_CAP)
 			limit = 300;
 		mon_json(o, since, limit, uid);
+	} else if (!strcmp(method, "viz")) {
+		/* Monitor network map: window (t0, t1] in wall ms (t1 0 = now;
+		 * t0 0 = 10 s before t1, negative = that many ms before t1),
+		 * optional app filter, series = the whole history's per-second
+		 * totals for the timeline */
+		uint32_t uid = j ? req_uid(j, NULL, 0) : NG_UID_NONE;
+		viz_json(o, j ? (long long)jnum(j, "t0", 0) : 0,
+		         j ? (long long)jnum(j, "t1", 0) : 0, uid,
+		         j ? jbool(j, "series", 0) : 0,
+		         j ? (int)jnum(j, "limit", 300) : 300,
+		         j ? (int)jnum(j, "dns_limit", 300) : 300);
 	} else if (!strcmp(method, "monitor.agg")) {
 		long long since = j ? (long long)jnum(j, "since", 0) : kv_num(body, "since", 0);
 		mon_agg_json(o, since);
@@ -532,6 +543,12 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			                                      (double)g_pol.learn_floor_s);
 			g_pol.cache_ttl_floor = (long long)jnum(j, "cache_ttl_floor",
 			                                        (double)g_pol.cache_ttl_floor);
+			int vr = (int)jnum(j, "viz_retention_s", g_pol.viz_retention_s);
+			if (vr < 0 || vr > 3600) {
+				reply_err(o, "viz_retention_s must be 0..3600");
+				goto out;
+			}
+			g_pol.viz_retention_s = vr;
 			int un = jbool(j, "upstream_network", g_pol.upstream_network);
 			if (un != g_pol.upstream_network) {
 				g_pol.upstream_network = un;
@@ -576,6 +593,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		pol_apply_bpf();
 		fw_rebuild(g_pol.mode_enforce);
 		mon_clear();
+		viz_clear();
 		hist_clear(NG_UID_NONE);
 		if (!g_d.no_radio) {
 			radio_set("wifi", 0);

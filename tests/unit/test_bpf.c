@@ -418,6 +418,70 @@ int main(void)
 	c = ctx4("8.8.8.8", 443);
 	CHECK(ng_connect4(&c) == 0, "uid 0 to 8.8.8.8:443 still denied without a rule");
 
+	printf("[flow accounting]\n");
+	{
+		struct ng_flow_key k;
+		struct ng_flow *fl;
+		u32 a = ip4("8.8.8.8");
+		memset(&k, 0, sizeof k);
+		k.cookie = 200;
+		memcpy(k.raddr, &a, 4);
+		k.rport = 443;
+		k.proto = 17;
+		k.fam = 4;
+		fl = h_lookup(&flows, &k);
+		CHECK(fl && fl->refused == 1 && fl->verdict == NG_FV_DENY && fl->uid == 0 &&
+		      !fl->tx_bytes && !fl->tx_pkts, "refused connect counted on its flow");
+		k.rport = 0;
+		k.proto = 6;
+		fl = h_lookup(&flows, &k);
+		CHECK(fl && fl->refused == 1, "refused TCP attempt: own flow (proto in the key)");
+		k.proto = 17;
+		CHECK(!h_lookup(&flows, &k), "allowed route probe leaves no flow");
+
+		u64 t = fake_now;
+		u32 b = ip4("203.0.113.9");
+		flow_acct(300, 10200, 4, &b, 6, 443, 40000, 1500, NG_FL_TX, NG_FV_ALLOW, 7, t);
+		flow_acct(300, 10200, 4, &b, 6, 443, 40000, 100, NG_FL_TX, NG_FV_ALLOW, 7, t + 5);
+		flow_acct(300, 65534, 4, &b, 6, 443, 40000, 9000, NG_FL_RX, NG_FV_NONE, 0, t + 9);
+		flow_acct(300, 10200, 4, &b, 6, 443, 40000, 60, NG_FL_DROP, NG_FV_DENY, 9, t + 12);
+		memset(&k, 0, sizeof k);
+		k.cookie = 300;
+		memcpy(k.raddr, &b, 4);
+		k.rport = 443;
+		k.proto = 6;
+		k.fam = 4;
+		fl = h_lookup(&flows, &k);
+		CHECK(fl && fl->tx_bytes == 1600 && fl->tx_pkts == 2 && fl->rx_bytes == 9000 &&
+		      fl->rx_pkts == 1 && fl->drops == 1 && !fl->refused, "tx / rx / drop counters");
+		CHECK(fl && fl->uid == 10200 && fl->lport == 40000 && fl->first_ns == t &&
+		      fl->last_ns == t + 12, "uid of the first packet, local port, times");
+		CHECK(fl && fl->verdict == NG_FV_DENY && fl->rule_id == 9, "latest verdict and its rule");
+		flow_acct(300, 10200, 4, &b, 6, 443, 40000, 10, NG_FL_RX, NG_FV_NONE, 0, t + 20);
+		fl = h_lookup(&flows, &k);
+		CHECK(fl && fl->verdict == NG_FV_DENY && fl->rule_id == 9 && fl->rx_bytes == 9010,
+		      "a received packet leaves the verdict alone");
+		flow_acct(300, 10200, 4, &b, 6, 8443, 40000, 10, NG_FL_TX, NG_FV_ALLOW, 7, t);
+		CHECK(h_lookup(&flows, &k) && ((struct ng_flow *)h_lookup(&flows, &k))->tx_pkts == 2,
+		      "another remote port is another flow");
+
+		u8 a6[16];
+		inet_pton(AF_INET6, "2001:db8::7", a6);
+		flow_acct(301, 10200, 6, a6, 17, 443, 5000, 1200, NG_FL_TX, NG_FV_PASS, 0, t);
+		struct ng_flow_key k6;
+		memset(&k6, 0, sizeof k6);
+		k6.cookie = 301;
+		memcpy(k6.raddr, a6, 16);
+		k6.rport = 443;
+		k6.proto = 17;
+		k6.fam = 6;
+		fl = h_lookup(&flows, &k6);
+		CHECK(fl && fl->tx_bytes == 1200 && fl->verdict == NG_FV_PASS,
+		      "v6 flow keyed by the full address");
+		CHECK(sizeof(struct ng_flow_key) == 32 && sizeof(struct ng_flow) == 64,
+		      "uapi sizes (daemon and BPF agree)");
+	}
+
 	reset();
 	printf("%d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;

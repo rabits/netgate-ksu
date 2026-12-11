@@ -33,7 +33,7 @@
 
 /* cgroup hooks netgate attaches: connect4/6, sendmsg4/6, egress,
  * recvmsg4/6 (bp.c SECMAP order = attach_mask bit) */
-#define NG_CGROUP_PROGS 7
+#define NG_CGROUP_PROGS 8
 
 #define NG_UID_NONE     0xffffffffu   /* unknown / not resolvable */
 /* uid filter for the "system" bucket: every uid below NG_FIRST_APP_UID */
@@ -147,6 +147,8 @@ typedef struct {
 	int on_timeout_allow;             /* 0 deny */
 	char upstream[NG_MAX_UPSTREAM][64]; /* ip[:port] / [v6]:port */
 	int n_upstream;
+	int viz_retention_s;              /* Monitor network map history in
+	                                     memory, seconds (0 = off) */
 	int upstream_network;             /* forward to the default network's own
 	                                     DNS servers (DHCP); upstream[] is the
 	                                     fallback (netdns.c) */
@@ -245,6 +247,32 @@ void dns_upstream_readable(int i);
 void dns_gate_handle_udp(int fd, int fam);
 void dns_gate_handle_tcp(int fd);
 void dns_tick(void);                                   /* timeouts, retries */
+
+int  dns_upstream_of_cookie(uint64_t cookie); /* gate upstream index or -1 */
+
+/* ---------- viz.c (Monitor network map history, memory only) ---------- */
+#define VIZ_DNS_ADDRS 2
+#define VIZ_RETENTION_DEFAULT 600
+enum { VIZ_VIA_FAIL = 0, VIZ_VIA_POLICY, VIZ_VIA_CACHE, VIZ_VIA_UPSTREAM,
+       VIZ_VIA_TIMEOUT };
+typedef struct {
+	uint32_t uid, rule_id;
+	const char *qname;
+	uint16_t qtype;
+	int verdict, via, asked;      /* NG_DNS_*, VIZ_VIA_*, held for a prompt */
+	const char *server;           /* upstream that answered / timed out */
+	long long arrived_ms;
+	uint8_t rcode;
+	int nans, n_addr;             /* A/AAAA records; the first kept */
+	uint8_t afam[VIZ_DNS_ADDRS];
+	uint8_t addr[VIZ_DNS_ADDRS][16];
+} viz_dns_t;
+void viz_tick(long long now);     /* reads the flows map once a second */
+void viz_clear(void);
+void viz_dns(const viz_dns_t *d);
+void viz_json(sbuf *o, long long t0, long long t1, uint32_t uid_filter,
+              int want_series, int flow_limit, int dns_limit);
+void viz_set_gate_lookup(int (*fn)(uint64_t));
 
 /* ---------- netdns.c ---------- */
 int  ng_upstreams(const char (**list)[64]); /* effective gate upstreams */

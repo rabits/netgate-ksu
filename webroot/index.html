@@ -64,6 +64,7 @@
   <div class="card">
     <div class="row">
       <div class="seg">
+        <button id="segMap" title="Network map: who sends and receives how much, through which part of netgate, and where to. Pause or rewind the last minutes.">Map</button>
         <button id="segLive" class="on" title="Every connection attempt as it happens">Live</button>
         <button id="segAgg" title="Per-app summary: attempt counts, deny share, last activity, most-attempted destinations">Aggregate</button>
       </div>
@@ -76,6 +77,43 @@
   </div>
   <div id="monList"></div>
   <div id="aggList"></div>
+  <div id="vizView" class="hidden">
+    <div class="card">
+      <div class="row tight">
+        <div class="seg" id="vizWin" title="How much time the map sums up">
+          <button data-w="10000" class="on">10 s</button><button data-w="60000">1 min</button><button data-w="300000">5 min</button><button data-w="0">All</button>
+        </div>
+        <button id="vizPlay" class="sec" title="Freeze the picture to look closer; Live jumps back to now">❚❚ Pause</button>
+      </div>
+      <div class="vtl-wrap" id="vizTlWrap">
+        <svg id="vizTl" role="img" aria-label="Traffic over the kept history: upload above the line, download below, blocked marks at the bottom"></svg>
+        <div class="vtip hidden" id="vizTlTip"></div>
+      </div>
+      <div class="row tight small muted"><span id="vizOld"></span><span id="vizWhen"></span><span>now</span></div>
+      <div class="hint">Drag or tap the strip to look back; the box marks the time the map shows. Upload is drawn above the line, download below (heights compressed so small traffic stays visible), red marks are blocked attempts.</div>
+      <div id="vizFocus" class="chips"></div>
+    </div>
+    <div class="vtiles" id="vizTiles"></div>
+    <div class="card vcard">
+      <div class="vback hidden" id="vizBack">
+        <button class="sec vback-btn" id="vizBackBtn" title="Leave the focus and show everything (or double-tap the map)">◀ All traffic</button>
+        <span class="small muted ell">showing only <b id="vizBackWhat"></b></span>
+      </div>
+      <div class="vlegend small" id="vizLegend"></div>
+      <div class="vsvg-wrap" id="vizWrap">
+        <svg id="vizSvg" role="img" aria-label="Network map: apps on the left, netgate in the middle, destinations on the right"></svg>
+        <div class="vtip hidden" id="vizTip"></div>
+      </div>
+      <div class="hint">Tap an app, a destination or a part of netgate to see only its traffic and the details below. Tap it again, double-tap the map or press <b>All traffic</b> to see everything again. Line thickness grows with the amount (bytes for traffic, count for lookups and blocked attempts).</div>
+    </div>
+    <div id="vizDetail"></div>
+    <div class="card"><div class="row tight"><div><b>Keep history in memory</b>
+      <div class="hint">For pausing and rewinding. Nothing is written to disk; it is gone after a restart. Off stops recording.</div></div>
+      <select id="vizKeep" style="width:auto">
+        <option value="0">off</option><option value="300">5 min</option><option value="600">10 min</option>
+        <option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option>
+      </select></div></div>
+  </div>
 </section>
 
 <section id="tab-rules">
@@ -243,6 +281,10 @@
       (Monitor tab).</li>
       <li>The <b>Rules</b> tab lists everything with hit counters; disable a rule to test it,
       and use <b>Export</b> as a backup before experiments.</li>
+      <li><b>Monitor → Map</b> draws who sends and receives how much, through the DNS gate or the
+      firewall, and where to. Pause it, drag the timeline strip to look back, tap any app or
+      destination to see only its connections and lookups. The history stays in memory only
+      (10 min by default, set at the bottom of that page).</li>
     </ol>
 
     <h3>Rule kinds</h3>
@@ -307,5 +349,6 @@
 <div id="toast" class="toast"></div>
 <div id="modal" class="modal hidden"><div class="modal-box" id="modalBox"></div></div>
 <script src="app.js"></script>
+<script src="viz.js"></script>
 </body>
 </html>

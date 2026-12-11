@@ -446,6 +446,7 @@ static void pol_defaults(void)
 	g_pol.dns_open_default = 1;
 	g_pol.learn_floor_s = NG_LEARN_FLOOR_DEFAULT_S;
 	g_pol.cache_ttl_floor = 60;
+	g_pol.viz_retention_s = VIZ_RETENTION_DEFAULT;
 	g_pol.next_rule_id = 1;
 }
 
@@ -522,6 +523,8 @@ static int pol_load_buf(const char *buf, size_t len)
 	g_pol.dns_open_default = jbool(root, "dns_open_default", 1);
 	g_pol.learn_floor_s = (long long)jnum(root, "learn_floor_s",
 	                                      NG_LEARN_FLOOR_DEFAULT_S);
+	g_pol.viz_retention_s = (int)jnum(root, "viz_retention_s",
+	                                  VIZ_RETENTION_DEFAULT);
 
 	g_pol.upstream_network = jbool(root, "upstream_network", 0);
 	jval *ups = jobj_get(root, "upstream_dns");
@@ -756,9 +759,9 @@ void pol_json_dump(sbuf *o)
 	          g_pol.prompt_timeout_ms,
 	          g_pol.on_timeout_allow ? "true" : "false");
 	sb_printf(o, "  \"dns_open_default\": %s,\n  \"learn_floor_s\": %lld,\n"
-	             "  \"cache_ttl_floor\": %lld,\n",
+	             "  \"cache_ttl_floor\": %lld,\n  \"viz_retention_s\": %d,\n",
 	          g_pol.dns_open_default ? "true" : "false",
-	          g_pol.learn_floor_s, g_pol.cache_ttl_floor);
+	          g_pol.learn_floor_s, g_pol.cache_ttl_floor, g_pol.viz_retention_s);
 	sb_puts(o, "  \"upstream_dns\": [");
 	for (int i = 0; i < g_pol.n_upstream; i++) {
 		sb_puts(o, i ? ", \"" : "\"");

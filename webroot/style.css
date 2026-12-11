@@ -157,3 +157,55 @@ nav button { position: relative; }
 .mini { white-space: nowrap; }
 .rule .acts { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 #appRules .row { align-items: center; }
+
+/* ---- Monitor → Map (viz.js) ---- */
+.vtl-wrap { position: relative; margin-top: 8px; touch-action: pan-y; cursor: crosshair; }
+.vtl-wrap svg, .vsvg-wrap svg { display: block; }
+.vsvg-wrap { position: relative; overflow: hidden; }
+.vtip {
+  position: absolute; z-index: 5; pointer-events: none; white-space: pre-line;
+  background: #0b1018; border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 8px; font-size: .72rem; line-height: 1.35; max-width: 230px; color: var(--text);
+}
+#vizTlTip { top: -6px; white-space: nowrap; max-width: none; transform: translateY(-100%); }
+.vtiles { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px; }
+@media (min-width: 640px) { .vtiles { grid-template-columns: repeat(4, 1fr); } }
+.vtile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; }
+.vtile .vval { font-size: 1.15rem; font-weight: 600; margin: 2px 0; }
+.vtile.bad { border-color: #7a2222; }
+.vsw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+.vlegend { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); margin: 0 4px 6px; align-items: center; }
+.vlegend span { display: inline-flex; align-items: center; gap: 4px; }
+.vcard { padding: 10px 6px; }
+.vt-name { font-size: 11px; fill: var(--text); paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; cursor: pointer; }
+.vt-sub { font-size: 9.5px; fill: var(--muted); paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; cursor: pointer; }
+.vt-empty { fill: var(--muted); font-size: 12px; }
+.vl { fill: none; cursor: pointer; }
+.vl:hover { stroke-opacity: .95; }
+.vl-block { stroke-dasharray: 5 3; }
+.vl-dash { fill: none; stroke-dasharray: 1 13; stroke-linecap: round; stroke-opacity: .5; animation: vdash linear infinite; }
+.vl-dash.rev { animation-direction: reverse; }
+@keyframes vdash { to { stroke-dashoffset: -28; } }
+.vn { cursor: pointer; }
+.vn.sel { stroke: #ffffff; stroke-width: 2; }
+.vtable-wrap { max-height: 420px; overflow: auto; margin-top: 6px; }
+table.vt { width: 100%; border-collapse: collapse; font-size: .74rem; }
+.vt th { text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); padding: 4px; position: sticky; top: 0; background: var(--card); }
+.vt td { padding: 5px 4px; border-bottom: 1px solid #1e2836; vertical-align: top; }
+.vt td.ell { max-width: 0; width: 100%; }
+.vt td.vv { white-space: nowrap; }
+.vt td.num, .vt th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vt tbody tr[data-f], .vt tbody tr[data-q], .vt tbody tr[data-a], .vt tbody tr[data-d] { cursor: pointer; }
+.vt tbody tr:active { background: #1c2942; }
+.vt .badge { margin: 0; padding: 2px 6px; font-size: .66rem; }
+.vtabs { margin: 8px 0 4px; }
+.vfilt { margin: 6px 0; }
+.vfilt button { padding: 4px 8px; font-size: .7rem; }
+.vmore { margin: 8px 0 0; }
+@media (prefers-reduced-motion: reduce) { .vl-dash { animation: none; display: none; } }
+
+/* leaving a map focus: a real button next to where the user tapped */
+.vback { display: flex; align-items: center; gap: 10px; margin: 0 4px 8px; min-width: 0; }
+.vback .ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vback-btn { min-height: 36px; padding: 6px 12px; white-space: nowrap; flex: none; }
+.vsvg-wrap svg { touch-action: manipulation; }

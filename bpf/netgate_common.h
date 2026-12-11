@@ -96,6 +96,11 @@ SEC("maps") struct bpf_map_def dnsnat = {
 	.type = BPF_MAP_TYPE_LRU_HASH, .key_size = sizeof(u64),
 	.value_size = sizeof(struct ng_dnsnat), .max_entries = 16384,
 };
+/* traffic accounting, see struct ng_flow (netgate_uapi.h) */
+SEC("maps") struct bpf_map_def flows = {
+	.type = BPF_MAP_TYPE_LRU_HASH, .key_size = sizeof(struct ng_flow_key),
+	.value_size = sizeof(struct ng_flow), .max_entries = NG_FLOW_MAX,
+};
 SEC("maps") struct bpf_map_def hcount = {
 	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(u32),
 	.value_size = sizeof(u64), .max_entries = 4,
@@ -316,6 +321,59 @@ static __always_inline __attribute__((unused)) void maybe_emit(u32 uid, u32 fam,
 		cur_comm(ev.comm, sizeof(ev.comm));
 	}
 	emit_event(&ev);
+}
+
+/* Count one packet (or one refused attempt) on its flow. `verdict` 0
+ * leaves the flow's verdict as it is (ingress has none of its own). The
+ * counters are atomic; first_ns/lport/verdict are plain stores, a racing
+ * CPU can only overwrite them with an equally current value. */
+static __always_inline __attribute__((unused)) void flow_acct(
+	u64 cookie, u32 uid, u32 fam, const void *raddr, u32 proto, u32 rport,
+	u32 lport, u32 len, int kind, u32 verdict, u32 rule, u64 now)
+{
+	struct ng_flow_key k;
+	struct ng_flow *f;
+
+	__builtin_memset(&k, 0, sizeof(k));
+	k.cookie = cookie;
+	if (fam == 4)
+		__builtin_memcpy(k.raddr, raddr, 4);
+	else
+		__builtin_memcpy(k.raddr, raddr, 16);
+	k.rport = (u16)rport;
+	k.proto = (u8)proto;
+	k.fam = (u8)fam;
+	f = map_lookup(&flows, &k);
+	if (!f) {
+		struct ng_flow n;
+		__builtin_memset(&n, 0, sizeof(n));
+		n.uid = uid;
+		n.first_ns = now;
+		n.last_ns = now;
+		n.lport = (u16)lport;
+		map_update(&flows, &k, &n, BPF_NOEXIST);
+		f = map_lookup(&flows, &k);
+		if (!f)
+			return;
+	}
+	f->last_ns = now;
+	if (verdict) {
+		f->verdict = (u8)verdict;
+		f->rule_id = rule;
+	}
+	if (!f->lport && lport)
+		f->lport = (u16)lport;
+	if (kind == NG_FL_TX) {
+		__sync_fetch_and_add(&f->tx_bytes, len);
+		__sync_fetch_and_add(&f->tx_pkts, 1);
+	} else if (kind == NG_FL_RX) {
+		__sync_fetch_and_add(&f->rx_bytes, len);
+		__sync_fetch_and_add(&f->rx_pkts, 1);
+	} else if (kind == NG_FL_DROP) {
+		__sync_fetch_and_add(&f->drops, 1);
+	} else {
+		__sync_fetch_and_add(&f->refused, 1);
+	}
 }
 
 #endif /* _NETGATE_COMMON_H */

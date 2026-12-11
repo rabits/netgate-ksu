@@ -12,7 +12,7 @@ CFLAGS="-D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compa
 
 SRC_CORE="$ROOT/src/pol.c $ROOT/src/plane.c $ROOT/src/dns.c $ROOT/src/mon.c \
   $ROOT/src/hist.c $ROOT/src/fw.c $ROOT/src/route.c $ROOT/src/json.c $ROOT/src/util.c \
-  $ROOT/src/persist.c $ROOT/src/netdns.c"
+  $ROOT/src/persist.c $ROOT/src/netdns.c $ROOT/src/viz.c"
 
 echo "== build =="
 $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \

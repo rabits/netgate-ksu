@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <arpa/inet.h>
@@ -83,6 +84,9 @@ typedef struct {
 	uint32_t rule_id;
 	uint32_t prompt_id;
 	long long created_ms;
+	long long arrived_ms;   /* query arrival (created_ms restarts upstream) */
+	int via;                /* VIZ_VIA_*: how it ended, for the network map */
+	int srv1;               /* upstream index + 1 that answered / timed out */
 } pend_e;
 
 typedef struct {
@@ -405,6 +409,37 @@ int dns_upstream_sync(void)
 
 int dns_upstream_fd(int i) { return i >= 0 && i < g_nup ? g_up[i].fd : -1; }
 
+int dns_upstream_of_cookie(uint64_t cookie)
+{
+	for (int i = 0; i < g_nup; i++)
+		if (g_up[i].fd >= 0 && cookie && g_up[i].cookie == cookie)
+			return i;
+	return -1;
+}
+
+static void up_name(int idx, char *out, size_t n)
+{
+	out[0] = 0;
+	if (idx < 0 || idx >= g_nup)
+		return;
+	const struct sockaddr_storage *a = &g_up[idx].addr;
+	char ip[INET6_ADDRSTRLEN] = "";
+	int port;
+	if (a->ss_family == AF_INET) {
+		const struct sockaddr_in *s = (const void *)a;
+		inet_ntop(AF_INET, &s->sin_addr, ip, sizeof ip);
+		port = ntohs(s->sin_port);
+	} else {
+		const struct sockaddr_in6 *s = (const void *)a;
+		inet_ntop(AF_INET6, &s->sin6_addr, ip, sizeof ip);
+		port = ntohs(s->sin6_port);
+	}
+	if (port == 53)
+		snprintf(out, n, "%s", ip);
+	else
+		snprintf(out, n, a->ss_family == AF_INET ? "%s:%d" : "[%s]:%d", ip, port);
+}
+
 static void pend_free(pend_e *p)
 {
 	if (p->tcp && p->fd >= 0)
@@ -608,8 +643,47 @@ static void build_simple(const uint8_t *q, size_t qlen, size_t qend,
 }
 
 /* ---------- client replies ---------- */
+static void viz_ans_cb(uint16_t type, uint8_t *ttlp, const uint8_t *rd,
+                       uint16_t rdlen, void *ctx)
+{
+	(void)ttlp;
+	viz_dns_t *d = ctx;
+	int fam = (type == 1 && rdlen == 4) ? 4 : (type == 28 && rdlen == 16) ? 6 : 0;
+	if (!fam)
+		return;
+	d->nans++;
+	if (d->n_addr < VIZ_DNS_ADDRS) {
+		d->afam[d->n_addr] = (uint8_t)fam;
+		memcpy(d->addr[d->n_addr], rd, rdlen);
+		d->n_addr++;
+	}
+}
+
+/* the lookup is finished: tell the network map how */
+static void viz_report(const pend_e *p, const uint8_t *buf, size_t len)
+{
+	char srv[64] = "";
+	viz_dns_t d;
+	memset(&d, 0, sizeof d);
+	d.uid = p->uid;
+	d.rule_id = p->rule_id;
+	d.qname = p->qname;
+	d.qtype = p->qtype;
+	d.verdict = p->verdict;
+	d.via = p->via;
+	d.asked = p->prompt_id != 0;
+	if (p->srv1)
+		up_name(p->srv1 - 1, srv, sizeof srv);
+	d.server = srv;
+	d.arrived_ms = p->arrived_ms;
+	d.rcode = len >= 4 ? buf[3] & 0x0f : 2;
+	walk_answers((uint8_t *)buf, len, viz_ans_cb, &d);
+	viz_dns(&d);
+}
+
 static void send_client(pend_e *p, const uint8_t *buf, size_t len)
 {
+	viz_report(p, buf, len);
 	if (p->tcp) {
 		uint8_t hdr[2] = { (uint8_t)(len >> 8), (uint8_t)len };
 		struct iovec iov[2] = { { hdr, 2 }, { (void *)buf, len } };
@@ -774,6 +848,7 @@ static void resolve(pend_e *p)
 	cache_e *c = cache_find(p->qname, p->qtype);
 	if (c) {
 		st.cache_hits++;
+		p->via = VIZ_VIA_CACHE;
 		answer_client(p, c->raw, c->rawlen,
 		              (uint32_t)((now_ms() - c->stored_ms) / 1000));
 		pend_free(p);
@@ -835,6 +910,8 @@ void dns_upstream_readable(int idx)
 			if (p->state != PS_UPSTREAM || p->qtype != qtype ||
 			    strcmp(p->qname, qname))
 				continue;
+			p->via = VIZ_VIA_UPSTREAM;
+			p->srv1 = idx + 1;
 			answer_client(p, buf, (size_t)n, 0);
 			pend_free(p);
 		}
@@ -887,6 +964,8 @@ static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid, int fd,
 	p->qtype = qtype;
 	p->uid = uid;
 	p->created_ms = now_ms();
+	p->arrived_ms = p->created_ms;
+	p->via = VIZ_VIA_FAIL;
 
 	uint32_t rid = 0;
 	int v = dns_decide(uid, qname, &rid);
@@ -901,6 +980,7 @@ static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid, int fd,
 	switch (v) {
 	case NG_DNS_REFUSE:
 		st.refuse++;
+		p->via = VIZ_VIA_POLICY;
 		reply_rcode(p, 5);
 		pend_free(p);
 		return;
@@ -984,6 +1064,7 @@ void dns_prompt_decided(uint32_t prompt_id, int allow, uint32_t rule_id)
 		if (p->state != PS_PROMPT || p->prompt_id != prompt_id)
 			continue;
 		if (!allow) {
+			p->via = VIZ_VIA_POLICY;
 			reply_rcode(p, 5);
 			pend_free(p);
 			continue;
@@ -1021,6 +1102,8 @@ void dns_tick(void)
 			pend_e *p = &pends[k];
 			if (p->state == PS_UPSTREAM && p->qtype == t->qtype &&
 			    !strcmp(p->qname, t->qname)) {
+				p->via = VIZ_VIA_TIMEOUT;
+				p->srv1 = t->srv + 1;
 				reply_rcode(p, 2);
 				pend_free(p);
 			}
@@ -1030,10 +1113,12 @@ void dns_tick(void)
 		pend_e *p = &pends[i];
 		long long age = now - p->created_ms;
 		if (p->state == PS_UPSTREAM && age > PEND_UP_MS) {
+			p->via = VIZ_VIA_TIMEOUT;
 			reply_rcode(p, 2);
 			pend_free(p);
 		} else if (p->state == PS_PROMPT &&
 		           age > g_pol.prompt_timeout_ms + 5000) {
+			p->via = VIZ_VIA_POLICY;
 			reply_rcode(p, 5); /* prompt vanished */
 			pend_free(p);
 		}

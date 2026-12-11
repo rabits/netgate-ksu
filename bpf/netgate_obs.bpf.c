@@ -4,7 +4,9 @@
  *   cgroup/egress   per-packet re-validation by SOCKET uid after netfilter
  *                   (revoked rule / expired learned IP / killed app drops
  *                   mid-stream), stamps the mark, records app DNS source
- *                   ports for gate attribution, emits egress events.
+ *                   ports for gate attribution, emits egress events,
+ *                   counts sent/dropped bytes per flow.
+ *   cgroup/ingress  counts received bytes per flow. Never drops.
  *   socket/ng_xt4/6 xt_bpf matchers for the DD chain: the netfilter layer
  *                   runs BEFORE cgroup egress on this kernel and must
  *                   decide on its own, so DD asks the same maps through
@@ -17,6 +19,11 @@
 #include "netgate_common.h"
 
 static __always_inline int v4_is_loopback(u32 raw) { return (raw & 0xffu) == 127u; }
+static __always_inline int v6_is_lo(const u8 *a)
+{
+	const u32 *w = (const u32 *)a;
+	return (w[0] | w[1] | w[2]) == 0 && w[3] == my_htonl(1u);
+}
 
 /* ---------------- cgroup egress ---------------- */
 
@@ -92,29 +99,89 @@ int ng_egress(struct __sk_buff *ctx)
 		return 1;
 	}
 
-	if (!f)
-		return 1;
-	if (f->mode == NG_MODE_MONITOR) {
-		/* pass-through, stamp so the DD netfilter layer agrees */
-		ctx->mark = NG_MARK(uid);
-		return 1;
-	}
-
 	u64 now = ktime_ns();
 	const void *daddr = fam == 4 ? (const void *)&ip4 : (const void *)daddr6;
-	int v = ng_policy(uid, fam, daddr, proto, dp, now, f, &rule);
-	if (v < 0)
-		return 1; /* privileged traffic without a rule: DD sys rows */
+	u32 fv;
+	int ret = 1;
 
-	maybe_emit(uid, fam, daddr, proto, dp, v ? NG_EV_ALLOW : NG_EV_DENY,
-	           rule, now, 0);
-	if (!v)
-		bump_stats(uid, 0); /* mid-stream drops; allows count at connect */
-	if (v) {
+	if (!f) {
+		fv = NG_FV_PASS;
+	} else if (f->mode == NG_MODE_MONITOR) {
+		/* pass-through, stamp so the DD netfilter layer agrees */
 		ctx->mark = NG_MARK(uid);
+		fv = NG_FV_PASS;
+	} else {
+		int v = ng_policy(uid, fam, daddr, proto, dp, now, f, &rule);
+		if (v < 0) {
+			fv = NG_FV_SYS; /* privileged, no rule: DD sys rows let it out */
+		} else {
+			maybe_emit(uid, fam, daddr, proto, dp,
+			           v ? NG_EV_ALLOW : NG_EV_DENY, rule, now, 0);
+			if (v) {
+				ctx->mark = NG_MARK(uid);
+				fv = NG_FV_ALLOW;
+			} else {
+				bump_stats(uid, 0); /* mid-stream drops; allows count at connect */
+				fv = NG_FV_DENY;
+				ret = 0;
+			}
+		}
+	}
+	flow_acct(sock_cookie(ctx), uid, fam, daddr, proto, dp, sp, ctx->len,
+	          ret ? NG_FL_TX : NG_FL_DROP, fv, rule, now);
+	return ret;
+}
+
+/* ---------------- cgroup ingress ----------------
+ * Runs from sk_filter on the receiving socket, skb data at the network
+ * header. Only counts; always returns 1. */
+
+SEC("cgroup/ingress")
+int ng_ingress(struct __sk_buff *ctx)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	u8 saddr[16];
+	u32 proto, sp = 0, dp = 0, fam;
+	u8 *b = data;
+
+	__builtin_memset(saddr, 0, sizeof(saddr));
+	if ((u16)ctx->protocol == 0x0008u) {
+		u32 ihl;
+		if (data + 20 > data_end)
+			return 1;
+		ihl = (b[0] & 0xfu) * 4u;
+		if (ihl < 20u || data + ihl > data_end)
+			return 1;
+		proto = b[9];
+		__builtin_memcpy(saddr, b + 12, 4);
+		if (v4_is_loopback(*(u32 *)saddr))
+			return 1;
+		fam = 4;
+		if ((proto == 6 || proto == 17) && data + ihl + 4 <= data_end) {
+			u16 *ports = (void *)(data + ihl);
+			sp = my_htons(ports[0]);
+			dp = my_htons(ports[1]);
+		}
+	} else if ((u16)ctx->protocol == 0xdd86u) {
+		if (data + 40 > data_end)
+			return 1;
+		proto = b[6];
+		__builtin_memcpy(saddr, b + 8, 16);
+		if (v6_is_lo(saddr))
+			return 1;
+		fam = 6;
+		if ((proto == 6 || proto == 17) && data + 40 + 4 <= data_end) {
+			u16 *ports = (void *)(data + 40);
+			sp = my_htons(ports[0]);
+			dp = my_htons(ports[1]);
+		}
+	} else {
 		return 1;
 	}
-	return 0;
+	flow_acct(sock_cookie(ctx), sock_uid(ctx), fam, saddr, proto, sp, dp,
+	          ctx->len, NG_FL_RX, NG_FV_NONE, 0, ktime_ns());
+	return 1;
 }
 
 /* ---------------- xt_bpf matchers (DD chain) ----------------

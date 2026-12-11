@@ -62,7 +62,7 @@ typedef struct {
 	int cgroup;  /* attached to the cgroup root (else: pinned only) */
 } bprog;
 
-static bmap g_maps[16];
+static bmap g_maps[32];
 static int g_nmaps;
 static bprog g_progs[12];
 static int g_nprogs;
@@ -131,6 +131,7 @@ static const struct secdef SECMAP[] = {
 	{ "cgroup/egress",   BPF_CGROUP_INET_EGRESS,   BPF_PROG_TYPE_CGROUP_SKB, 1 },
 	{ "cgroup/recvmsg4", BPF_CGROUP_UDP4_RECVMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
 	{ "cgroup/recvmsg6", BPF_CGROUP_UDP6_RECVMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/ingress",  BPF_CGROUP_INET_INGRESS,  BPF_PROG_TYPE_CGROUP_SKB, 1 },
 	{ "socket/ng_xt4",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
 	{ "socket/ng_xt6",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
 };
@@ -221,6 +222,11 @@ int bp_load_object(const char *path)
 		if (map_fd(nm) >= 0) {
 			ng_log("bpf: map %s reused", nm);
 			continue; /* owned by an earlier-loaded object */
+		}
+		if (g_nmaps >= (int)(sizeof g_maps / sizeof g_maps[0])) {
+			ng_log("bpf: too many maps (%s): raise g_maps", nm);
+			free(buf);
+			return -1;
 		}
 		uint32_t mflags = *(uint32_t *)(def + 16);
 		if (ks == 0 && vs == 0 && max > 0)

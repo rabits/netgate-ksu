@@ -268,6 +268,8 @@ static long long ttl_left_s(const struct ng_verdict *v)
 }
 
 /* ---------------- API helpers ---------------- */
+static int test_gate_of_cookie(uint64_t c) { return c == 77 ? 0 : -1; }
+
 static char *api(const char *method, const char *body, const char *dump)
 {
 	sbuf o;
@@ -1313,6 +1315,206 @@ int main(int argc, char **argv)
 		free(js);
 		r = query(10102, "example.com", 1, 3000);
 		CHECK(r.got && r.rcode == 0, "original upstream restored");
+	}
+
+	printf("[network map history]\n");
+	{
+		viz_set_gate_lookup(test_gate_of_cookie);
+		long long T = now_ms() - 60000; /* frames in the past: the API clamps to now */
+		long long mono = now_ns();
+		const long long S = 1000000000LL;
+		struct ng_flow_key ka, kb, kc, kd;
+		struct ng_flow va, vb, vc, vd;
+		memset(&ka, 0, sizeof ka);
+		ka.cookie = 1;
+		inet_pton(AF_INET, "93.184.216.34", ka.raddr);
+		ka.rport = 443;
+		ka.proto = 6;
+		ka.fam = 4;
+		memset(&va, 0, sizeof va);
+		va.uid = 10101;
+		va.tx_bytes = 1000;
+		va.rx_bytes = 5000;
+		va.tx_pkts = 4;
+		va.rx_pkts = 6;
+		va.first_ns = (uint64_t)(mono - 5 * S);
+		va.last_ns = (uint64_t)(mono - S);
+		va.lport = 40001;
+		va.verdict = NG_FV_ALLOW;
+		va.rule_id = 7;
+		bp_update("flows", &ka, &va);
+		iphost_learn(10101, 4, ka.raddr, "example.com", 60000);
+		viz_tick(T);
+		js = api("viz", "{\"t0\":1,\"t1\":0}", NULL);
+		CHECK(strstr(js, "\"on\":true") && strstr(js, "\"total\":{\"tx\":0,\"rx\":0"),
+		      "first read: existing counters are history, not traffic (%s)", js);
+		free(js);
+
+		va.tx_bytes = 1500;
+		va.rx_bytes = 9000;
+		va.tx_pkts = 6;
+		va.rx_pkts = 9;
+		va.last_ns = (uint64_t)now_ns();
+		bp_update("flows", &ka, &va);
+		kb = ka;
+		kb.cookie = 2;
+		inet_pton(AF_INET, "203.0.113.5", kb.raddr);
+		memset(&vb, 0, sizeof vb);
+		vb.uid = 10104;
+		vb.refused = 3;
+		vb.verdict = NG_FV_DENY;
+		vb.rule_id = 9;
+		vb.first_ns = vb.last_ns = (uint64_t)now_ns();
+		bp_update("flows", &kb, &vb);
+		memset(&kc, 0, sizeof kc);
+		kc.cookie = 77;
+		inet_pton(AF_INET, "192.0.2.53", kc.raddr);
+		kc.rport = 53;
+		kc.proto = 17;
+		kc.fam = 4;
+		memset(&vc, 0, sizeof vc);
+		vc.uid = 0;
+		vc.tx_bytes = 80;
+		vc.rx_bytes = 200;
+		vc.tx_pkts = vc.rx_pkts = 1;
+		vc.verdict = NG_FV_ALLOW;
+		vc.first_ns = vc.last_ns = (uint64_t)now_ns();
+		bp_update("flows", &kc, &vc);
+		viz_tick(T + 1000);
+
+		char body[256];
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld}", T + 500, T + 1500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"total\":{\"tx\":580,\"rx\":4200,\"drops\":0,\"refused\":3,\"flows\":3"),
+		      "second read: deltas (%s)", js);
+		CHECK(strstr(js, "\"pkg\":\"com.test.allowed\",\"host\":\"example.com\",\"ip\":\"93.184.216.34\","
+		                 "\"fam\":4,\"port\":443,\"lport\":40001,\"proto\":6,\"v\":\"allow\",\"rule\":7,"
+		                 "\"gate\":0,\"tx\":500,\"rx\":4000,\"txp\":2,\"rxp\":3"),
+		      "flow: app, host learned from DNS, verdict, window bytes");
+		CHECK(strstr(js, "\"ttx\":1500,\"trx\":9000"), "flow totals include its history");
+		CHECK(strstr(js, "\"ip\":\"203.0.113.5\"") && strstr(js, "\"v\":\"deny\",\"rule\":9") &&
+		      strstr(js, "\"refused\":3"), "refused attempts on their own flow");
+		CHECK(strstr(js, "\"ip\":\"192.0.2.53\"") && strstr(js, "\"gate\":1"),
+		      "the gate's upstream socket is marked");
+		CHECK(strstr(js, "\"gate\":{\"tx\":80,\"rx\":200}") && !strstr(js, "{\"uid\":0,"),
+		      "gate traffic reported apart, not as an app");
+		CHECK(strstr(js, "{\"uid\":10101,\"pkg\":\"com.test.allowed\",\"tx\":500,\"rx\":4000") &&
+		      strstr(js, "{\"uid\":10104,\"pkg\":\"com.test.denyhost\",\"tx\":0,\"rx\":0,\"txp\":0,"
+		                 "\"rxp\":0,\"drops\":0,\"refused\":3,\"flows\":1"),
+		      "per-app sums");
+		char *a1 = strstr(js, "\"ip\":\"93.184.216.34\""), *a2 = strstr(js, "\"ip\":\"203.0.113.5\"");
+		CHECK(a1 && a2 && a2 < a1, "flows ordered by weight: a refusal weighs 2 kB (6 > 4.5)");
+		free(js);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"limit\":1}", T + 500, T + 1500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"more_flows\":2") && strstr(js, "203.0.113.5") &&
+		      !strstr(js, "93.184.216.34"), "flow limit keeps the heaviest");
+		free(js);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld}", T - 500, T + 500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"flows\":[]"), "an earlier window has none of it");
+		free(js);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"pkg\":\"com.test.denyhost\"}",
+		         T + 500, T + 1500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "203.0.113.5") && !strstr(js, "93.184.216.34") &&
+		      strstr(js, "\"total\":{\"tx\":0,\"rx\":0,\"drops\":0,\"refused\":3,\"flows\":1"),
+		      "app filter");
+		free(js);
+
+		/* the kernel entry was evicted and recreated: count from zero */
+		va.first_ns = (uint64_t)now_ns();
+		va.tx_bytes = 100;
+		va.rx_bytes = 0;
+		va.tx_pkts = 1;
+		va.rx_pkts = 0;
+		bp_update("flows", &ka, &va);
+		/* an entry idle for over a minute leaves the kernel map */
+		kd = kc;
+		kd.cookie = 78;
+		memset(&vd, 0, sizeof vd);
+		vd.uid = 10102;
+		vd.tx_bytes = 1;
+		vd.first_ns = (uint64_t)(now_ns() - 90 * S);
+		vd.last_ns = (uint64_t)(now_ns() - 70 * S);
+		bp_update("flows", &kd, &vd);
+		long dels = fake_bp_deletes("flows");
+		viz_tick(T + 2000);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld}", T + 1500, T + 2500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"total\":{\"tx\":100,\"rx\":0,\"drops\":0,\"refused\":0,\"flows\":1"),
+		      "recreated entry counted from zero (%s)", js);
+		free(js);
+		CHECK(fake_bp_deletes("flows") == dels + 1 && fake_bp_count("flows") == 3,
+		      "idle entry deleted from the kernel map");
+		js = api("viz", "{\"t0\":-58800}", NULL); /* frames sit at now-60 s .. now-58 s */
+		CHECK(strstr(js, "\"total\":{\"tx\":100,"), "relative window (t0 < 0) from the daemon's now");
+		free(js);
+
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"series\":true}", T + 500, T + 2500);
+		js = api("viz", body, "viz_series");
+		char *se = strstr(js, "\"series\":{\"t0\":");
+		CHECK(se && strstr(se, "\"step\":1000"), "series over the history");
+		if (se) {
+			char *tx = strstr(se, "\"tx\":[");
+			long sum = 0;
+			for (char *p = tx ? tx + 6 : NULL; p && *p && *p != ']'; ) {
+				sum += strtol(p, &p, 10);
+				if (*p == ',')
+					p++;
+			}
+			CHECK(sum == 680, "series tx adds up (%ld)", sum);
+		}
+		free(js);
+
+		/* lookups: where each answer came from */
+		r = query(10102, "example.com", 1, 3000);
+		r = query(10104, "ads.example.com", 1, 3000);
+		js = api("viz", "{}", NULL);
+		CHECK(strstr(js, "\"pkg\":\"com.test.denyhost\",\"q\":\"ads.example.com\",\"qtype\":1,"
+		                 "\"v\":\"refuse\",\"via\":\"refused\",\"server\":\"\",\"rcode\":5"),
+		      "refused lookup: by the policy (%s)", js);
+		CHECK(strstr(js, "\"q\":\"example.com\",\"qtype\":1,\"v\":\"open\",\"via\":\"") &&
+		      strstr(js, "\"addrs\":[\"93.184.216.34\"]"), "answered lookup with its address");
+		CHECK(strstr(js, "\"dns_blocked\":1"), "blocked lookups counted per app");
+		free(js);
+		snprintf(body, sizeof body, "{\"upstream_dns\":[\"127.0.0.1:%u\"]}", srv_port);
+		js = api("config.set", body, NULL);
+		free(js);
+		r = query(10102, "v6.example.com", 28, 3000);
+		js = api("viz", "{}", NULL);
+		snprintf(body, sizeof body, "\"q\":\"v6.example.com\",\"qtype\":28,\"v\":\"open\","
+		         "\"via\":\"upstream\",\"server\":\"127.0.0.1:%u\",\"rcode\":0", srv_port);
+		CHECK(strstr(js, body) && strstr(js, "\"addrs\":[\"2001:db8::1\"]"),
+		      "upstream answer names its server");
+		free(js);
+		r = query(10102, "v6.example.com", 28, 3000);
+		js = api("viz", "{\"series\":true}", "viz_dns");
+		CHECK(strstr(js, "\"q\":\"v6.example.com\",\"qtype\":28,\"v\":\"open\",\"via\":\"cache\""),
+		      "repeat served from the cache");
+		free(js);
+
+		/* retention setting */
+		js = api("config.set", "{\"viz_retention_s\":5000}", NULL);
+		CHECK(strstr(js, "\"ok\":false"), "retention capped at an hour");
+		free(js);
+		js = api("config.set", "{\"viz_retention_s\":0}", NULL);
+		free(js);
+		viz_tick(T + 3000);
+		js = api("viz", "{}", NULL);
+		CHECK(strstr(js, "\"on\":false,\"retention_s\":0"), "0 turns the map off: %s", js);
+		free(js);
+		char *ex = api("rules", NULL, NULL);
+		CHECK(strstr(ex, "\"viz_retention_s\": 0"), "retention saved with the policy");
+		free(ex);
+		js = api("config.set", "{\"viz_retention_s\":600}", NULL);
+		free(js);
+		viz_tick(T + 4000);
+		js = api("viz", "{\"t0\":1}", NULL);
+		CHECK(strstr(js, "\"on\":true,\"retention_s\":600") && strstr(js, "\"flows\":[]"),
+		      "back on, history starts fresh");
+		free(js);
+		viz_set_gate_lookup(NULL);
 	}
 
 	printf("[DD chain]\n");

@@ -145,6 +145,57 @@ struct ng_dnsnat {
 	uint32_t fam;     /* 4 or 6                 */
 };
 
+/* Traffic accounting for the Monitor's network map: one `flows` entry per
+ * socket and remote endpoint (an unconnected UDP socket talking to three
+ * servers has three). Egress counts what left, ingress what arrived,
+ * egress re-validation the packets it dropped, connect/sendmsg the
+ * attempts it refused. netgated reads the map every second and turns the
+ * counters into per-second deltas; it deletes entries idle for a while,
+ * the LRU covers the rest. Loopback traffic is not counted (DNS to the
+ * gate is shown from the gate's own log). */
+#define NG_FLOW_MAX 8192
+
+struct ng_flow_key {
+	__u64 cookie;       /* socket cookie                       */
+	__u8  raddr[16];    /* remote address; v4 in the first 4   */
+	__u16 rport;        /* remote port, host order             */
+	__u8  proto;        /* 6 | 17 | other                      */
+	__u8  fam;          /* 4 | 6                               */
+	__u32 pad;
+};
+
+enum ng_flow_verdict {
+	NG_FV_NONE  = 0,    /* only received so far                */
+	NG_FV_ALLOW = 1,    /* the policy allowed it               */
+	NG_FV_DENY  = 2,    /* the policy refused / dropped it     */
+	NG_FV_PASS  = 3,    /* monitor mode: not checked           */
+	NG_FV_SYS   = 4,    /* privileged uid without a rule: the
+	                     * DD chain decided (and let it out)   */
+};
+
+struct ng_flow {
+	__u64 tx_bytes;     /* IP bytes sent                       */
+	__u64 rx_bytes;     /* IP bytes received                   */
+	__u64 first_ns;     /* CLOCK_MONOTONIC                     */
+	__u64 last_ns;
+	__u32 tx_pkts;
+	__u32 rx_pkts;
+	__u32 drops;        /* packets egress re-validation dropped */
+	__u32 refused;      /* connect()/sendmsg() refused (EPERM) */
+	__u32 uid;
+	__u32 rule_id;      /* rule behind the latest verdict      */
+	__u16 lport;        /* local port, host order (0 unknown)  */
+	__u8  verdict;      /* enum ng_flow_verdict, the latest    */
+	__u8  pad;
+	__u32 pad2;
+};
+
+/* flow_acct() kinds */
+#define NG_FL_TX      0
+#define NG_FL_RX      1
+#define NG_FL_DROP    2
+#define NG_FL_REFUSED 3
+
 #define NG_UID_ANY 0xfffffffeU  /* wildcard-uid policy rows */
 
 #define NG_EQ_SLOTS   2048

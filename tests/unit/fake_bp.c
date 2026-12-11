@@ -34,6 +34,7 @@ static fmap maps[] = {
 	{ "rhits", 4, 8, 16384 },
 	{ "eq", 4, sizeof(struct ng_event), NG_EQ_SLOTS },
 	{ "eq_wpos", 4, 8, 1 },
+	{ "flows", sizeof(struct ng_flow_key), sizeof(struct ng_flow), NG_FLOW_MAX },
 };
 #define NMAPS (sizeof maps / sizeof maps[0])
 

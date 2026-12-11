@@ -299,7 +299,7 @@ def tests(r, ph, esp):
     fw, dns = st.get("fw", {}), st.get("dns", {})
     log("[status]")
     want = st.get("progs_expected", 0)
-    r.check(want == 7, "daemon expects 7 cgroup hooks", want)
+    r.check(want == 8, "daemon expects 8 cgroup hooks", want)
     r.check(st.get("attach_mask") == (1 << want) - 1, f"all {want} cgroup hooks attached", st.get("attach_mask"))
     r.check(st.get("progs_attached") == want, "exactly one program set attached", st.get("progs_attached"))
     r.check(fw.get("anchor_v4") and fw.get("anchor_v6"), "DD anchored in OUTPUT (v4+v6)", fw)

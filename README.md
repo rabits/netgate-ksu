@@ -19,9 +19,12 @@ app connect/sendto/recvfrom/egress
   │                                  EPERM feedback, monitor events   [BPF #1]
   ├─ cgroup/recvmsg4|6               gate replies carry the server the app
   │                                  asked as source (dnsnat)         [BPF #1]
-  └─ cgroup/egress                   per-packet decision by SOCKET uid,
-                                     mark 0x4Exxxxxx on allow, DNS
-                                     src-port→uid attribution         [BPF #2]
+  ├─ cgroup/egress                   per-packet decision by SOCKET uid,
+  │                                  mark 0x4Exxxxxx on allow, DNS
+  │                                  src-port→uid attribution, bytes
+  │                                  sent/dropped per flow            [BPF #2]
+  └─ cgroup/ingress                  bytes received per flow (counts
+                                     only, never drops)               [BPF #2]
 netfilter OUTPUT
   ├─ DD anchor (jump, inserted before netd chains, re-inserted by watchdog)
   └─ DD chain: lo | killed apps DROP | established | plumbing (dhcp,
@@ -108,6 +111,38 @@ edit never leaves an instant in which allowed apps lose their rows.
 5. **Open addresses** shows what the app's rules opened right now;
    **Recent activity** the live events of this app. Monitor prompts and the
    event details link to the same page.
+
+## WebUI: the network map (Monitor → Map)
+
+A picture of what the phone's network is doing: apps on the left, netgate in
+the middle (**DNS gate** for lookups, **Firewall** for connections), and on
+the right the DNS servers, the gate's cache, the places apps talk to and a
+**Blocked** sink. Line thickness grows with bytes (traffic: blue part sent,
+orange part received) or with counts (lookups, blocked attempts); in live
+mode dots run along the lines in the direction the data goes.
+
+* **Pause** freezes the picture; the **timeline strip** (upload above the
+  line, download below, blocked attempts as red marks) moves the window back
+  in time — drag or tap it; **Live** returns to now. The window is 10 s,
+  1 min, 5 min or the whole history.
+* **Tap** an app, a destination, the DNS gate, a DNS server, the cache, the
+  firewall or Blocked: the map and the timeline show only its traffic, and
+  the tables below list its connections (bytes each way, verdict), its
+  lookups (verdict, answered by cache / which server / refused, latency,
+  addresses) and what was blocked and by which part. Tap a row for the
+  details of one connection or lookup.
+* **Keep history in memory** (bottom of the page; policy `viz_retention_s`,
+  default 10 min, max 60, 0 = off). History lives only in the daemon's
+  memory and is gone after a restart.
+
+How it is measured: the BPF hooks count every non-loopback packet per socket
+and remote endpoint in the `flows` LRU map (egress: sent / dropped; ingress:
+received; connect/sendmsg: refused attempts). netgated reads the map once a
+second (`viz.c`) and keeps per-second deltas in bounded rings (16384 flows,
+262144 records, 8192 lookups; when full, the oldest seconds go first). The
+DNS gate reports every finished lookup with its route. `netgated ctl viz
+'{"t0":-60000,"pkg":"org.fdroid.fdroid","series":true}'` returns the same
+data as JSON (`t0`/`t1` wall-clock ms, a negative `t0` is relative to now).
 
 ## Airplane persistence
 
@@ -222,11 +257,11 @@ The device comes back boot-in-airplane, protected by default.
 |---|---|
 | `bin/netgated` | daemon (static, aarch64) — loader, gate, API, watchdog |
 | `bpf/netgate.bpf.o` | enforcement: connect4/6 + sendmsg4/6 sock_addr hooks, recvmsg4/6 reverse translation of DNS replies |
-| `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress |
+| `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress, byte counting: cgroup/ingress |
 | `system/bin/netd` | patched netd (same-length `%s`→`%%s` nullify of its iptables jump so the DD anchor survives `iptablesRestore`; built by `tools/patch_netd.py`, verified byte-identical size) |
 | `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams, `upstream_network`) |
 | `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
-| `webroot/` | KernelSU WebUI (status, apps, rules, live monitor, prompts, stats) |
+| `webroot/` | KernelSU WebUI (status, apps, rules, live monitor + network map `viz.js`, prompts, stats) |
 | `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
 | `action.sh` / `service.sh` / `autostart.sh` | lifecycle |
 

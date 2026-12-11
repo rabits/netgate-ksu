@@ -95,6 +95,7 @@ function showTab(name) {
   if (name === 'apps') { if (curApp) loadAppDetail(); else loadApps(); }
   if (name === 'settings') { loadSettings(); loadFlags(); }
   if (name === 'monitor' && monView === 'agg') refreshAgg();
+  if (window.vizShow) window.vizShow(name === 'monitor' && monView === 'map');
 }
 document.querySelectorAll('nav button').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
 
@@ -419,15 +420,23 @@ $('btnAppEvents').onclick = async () => {
 };
 
 /* ---------- monitor ---------- */
+$('segMap').onclick = () => setMonView('map');
 $('segLive').onclick = () => setMonView('live');
 $('segAgg').onclick = () => setMonView('agg');
 function setMonView(v) {
   monView = v;
+  try { localStorage.setItem('ng_monview', v); } catch (e) {}
+  $('segMap').classList.toggle('on', v === 'map');
   $('segLive').classList.toggle('on', v === 'live');
   $('segAgg').classList.toggle('on', v === 'agg');
   $('monTip').style.display = v === 'live' ? '' : 'none';
   $('monList').style.display = v === 'live' ? '' : 'none';
   $('aggList').style.display = v === 'agg' ? '' : 'none';
+  $('btnMonPause').style.display = v === 'map' ? 'none' : '';
+  $('btnMonClear').style.display = v === 'map' ? 'none' : '';
+  $('monCount').style.display = v === 'map' ? 'none' : '';
+  $('vizView').classList.toggle('hidden', v !== 'map');
+  if (window.vizShow) window.vizShow(v === 'map');
   if (v === 'agg') refreshAgg();
 }
 async function refreshAgg() {
@@ -712,7 +721,7 @@ if (HTTP && !TOKEN) {
   $('statusCard').innerHTML =
     '<div class="row"><div>Open with the daemon token:<br><code>http://127.0.0.1:50240/?t=$(cat /data/adb/netgate_ksu/api.token)</code></div></div>';
 }
-loadStatus(); setMonView('live'); pollMonitor();
+loadStatus(); setMonView(localStorage.getItem('ng_monview') || 'map'); pollMonitor();
 setInterval(pollMonitor, 2500);
 setInterval(() => {
   const vis = id => $('tab-' + id).classList.contains('on');
