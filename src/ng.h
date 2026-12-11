@@ -20,6 +20,7 @@
 #endif
 #define NG_MODDIR       "/data/adb/modules/netgate_ksu"
 #define NG_BPFPIN       "/sys/fs/bpf/netgate"
+#define NG_VERSION "3.0.0"
 #define NG_SOCK         NG_RUNDIR "/api.sock"
 #define NG_HTTP_PORT    50240
 #define NG_TOKEN        NG_RUNDIR "/api.token"
@@ -117,6 +118,8 @@ typedef struct {
 	int has_def;           /* 0 = follows the global default */
 	host_rule *hosts;
 	int nhosts, cap_hosts;
+	uint32_t uid_cache;    /* pol_app_uid() result while uid_gen matches */
+	unsigned uid_gen;      /* the packages.list generation it was read at */
 } app_rule;
 
 typedef struct {
@@ -149,6 +152,7 @@ typedef struct {
 	int n_upstream;
 	int viz_retention_s;              /* Monitor network map history in
 	                                     memory, seconds (0 = off) */
+	int viz_capture;                  /* VIZ_CAP_*: when the map records */
 	int upstream_network;             /* forward to the default network's own
 	                                     DNS servers (DHCP); upstream[] is the
 	                                     fallback (netdns.c) */
@@ -221,10 +225,13 @@ int  bp_count_named(const char *cgroup_path);
 void bp_unpin_all(const char *dir);
 int  bp_query_attached(void);                  /* bitmask of attached types */
 int  bp_fd(const char *map_name);
+int  bp_prog_fd(const char *sec);               /* loaded program by section */
 int  bp_update(const char *map, const void *k, const void *v);
 int  bp_delete(const char *map, const void *k);
 int  bp_get(const char *map, const void *k, void *v);
 int  bp_next(const char *map, const void *k, void *nk);
+int  bp_dump(const char *map, void *keys, void *vals, int max, size_t ks, size_t vs);
+int  bp_delete_many(const char *map, const void *keys, int n, size_t ks);
 long sys_bpf(int cmd, void *attr, size_t size);
 int  bp_fd_resolved(const char *name);
 int  bp_ring_start(void);
@@ -253,6 +260,17 @@ int  dns_upstream_of_cookie(uint64_t cookie); /* gate upstream index or -1 */
 /* ---------- viz.c (Monitor network map history, memory only) ---------- */
 #define VIZ_DNS_ADDRS 2
 #define VIZ_RETENTION_DEFAULT 600
+/* when the map records (counting costs every packet a map update and the
+ * daemon a read of the flows map per second, so by default only while
+ * someone looks at it) */
+enum { VIZ_CAP_AUTO = 0,   /* while the WebUI map is open, + VIZ_LINGER_MS */
+       VIZ_CAP_ALWAYS,
+       VIZ_CAP_OFF };
+#define VIZ_LINGER_MS 60000
+const char *viz_cap_name(int cap);
+int  viz_cap_parse(const char *s);  /* -1 unknown */
+int  viz_recording(void);           /* flags.acct follows this */
+int  viz_check(void);               /* unit tests: 0 = internal lists agree */
 enum { VIZ_VIA_FAIL = 0, VIZ_VIA_POLICY, VIZ_VIA_CACHE, VIZ_VIA_UPSTREAM,
        VIZ_VIA_TIMEOUT };
 typedef struct {

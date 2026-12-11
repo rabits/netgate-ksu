@@ -375,6 +375,7 @@ static void http_serve_conn(int fd)
 		{ "/", "index.html", "text/html" },
 		{ "/index.html", "index.html", "text/html" },
 		{ "/app.js", "app.js", "application/javascript" },
+		{ "/viz.js", "viz.js", "application/javascript" },
 		{ "/style.css", "style.css", "text/css" },
 		{ "/icon.svg", "icon.svg", "image/svg+xml" },
 		{ "/config.json", "config.json", "application/json" },

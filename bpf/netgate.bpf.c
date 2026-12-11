@@ -63,7 +63,7 @@ static __always_inline int decide(void *ctx, u32 uid, u32 dport, u32 fam,
 	}
 	bump_stats(uid, allow);
 	maybe_emit(uid, fam, daddr, proto, dport, reason, rule, now, 1);
-	if (!allow)
+	if (!allow && f->acct)
 		flow_acct(sock_cookie(ctx), uid, fam, daddr, proto, dport, 0, 0,
 		          NG_FL_REFUSED, NG_FV_DENY, rule, now);
 	return allow;
@@ -83,6 +83,14 @@ static __always_inline int route_probe(u32 proto, u32 dp)
 static __always_inline int v6_is_loopback(const u32 *w)
 {
 	return (w[0] | w[1] | w[2]) == 0 && w[3] == my_htonl(1u);
+}
+/* ::ffff:a.b.c.d — an AF_INET6 socket talking IPv4. Every java.net socket
+ * on Android is AF_INET6 (PlainSocketImpl.socketCreate), so this is how
+ * Java apps reach IPv4 servers. The packets are IPv4 and egress judges
+ * them by the IPv4 rules; the connect is judged by the same rules. */
+static __always_inline int v6_is_v4mapped(const u32 *w)
+{
+	return (w[0] | w[1]) == 0 && w[2] == my_htonl(0x0000ffffu);
 }
 
 /* system plumbing for privileged uids: DHCP (both directions of the 67/68
@@ -142,7 +150,8 @@ static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
 	}
 	if (zero)
 		return 1;
-	if (v6_is_loopback(ip6)) {
+	int mapped = v6_is_v4mapped(ip6);
+	if (v6_is_loopback(ip6) || (mapped && v4_is_loopback(ip6[3]))) {
 		if (dp == 53) {
 			u64 ck = sock_cookie(ctx);
 			map_delete(&dnsnat, &ck);
@@ -168,6 +177,8 @@ static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
 		ctx->user_port = my_htons(NG_GATE_PORT);
 		return 1;
 	}
+	if (mapped)
+		return decide(ctx, uid, dp, 4, proto, &ip6[3]);
 	return decide(ctx, uid, dp, 6, proto, ip6);
 }
 

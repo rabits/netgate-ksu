@@ -55,6 +55,7 @@ static enum rule_action s2act(const char *s)
 /* ---------- pkg resolution ---------- */
 static struct { char pkg[128]; uint32_t uid; } pkgmap[NG_MAX_PKGS];
 static int n_pkgmap;
+static unsigned pkg_gen = 1; /* bumped per packages.list read (pol_app_uid cache) */
 
 uint32_t pol_uid_of(const char *pkg)
 {
@@ -121,6 +122,7 @@ int pol_rescan_pkgs(void)
 		return n_pkgmap;
 	}
 	n_pkgmap = 0;
+	pkg_gen++; /* cached app uids are stale */
 	char *save = buf;
 	for (char *ln = strtok_r(buf, "\n", &save); ln;
 	     ln = strtok_r(NULL, "\n", &save)) {
@@ -141,11 +143,17 @@ int pol_rescan_pkgs(void)
 }
 
 /* ---------- apps ---------- */
+/* package -> uid is a scan of packages.list; the DNS gate asks it for
+ * every app rule on every lookup, so the answer is kept in the rule until
+ * the package list is read again (300 apps with rules: 220 us -> ~1 us) */
 uint32_t pol_app_uid(const app_rule *a)
 {
-	if (!strcmp(a->pkg, "system"))
-		return NG_UID_NONE;
-	return pol_uid_of(a->pkg);
+	app_rule *m = (app_rule *)a; /* cache fields only */
+	if (m->uid_gen != pkg_gen) {
+		m->uid_cache = !strcmp(a->pkg, "system") ? NG_UID_NONE : pol_uid_of(a->pkg);
+		m->uid_gen = pkg_gen;
+	}
+	return m->uid_cache;
 }
 
 app_rule *pol_app_find(const char *pkg)
@@ -447,6 +455,7 @@ static void pol_defaults(void)
 	g_pol.learn_floor_s = NG_LEARN_FLOOR_DEFAULT_S;
 	g_pol.cache_ttl_floor = 60;
 	g_pol.viz_retention_s = VIZ_RETENTION_DEFAULT;
+	g_pol.viz_capture = VIZ_CAP_AUTO;
 	g_pol.next_rule_id = 1;
 }
 
@@ -525,6 +534,8 @@ static int pol_load_buf(const char *buf, size_t len)
 	                                      NG_LEARN_FLOOR_DEFAULT_S);
 	g_pol.viz_retention_s = (int)jnum(root, "viz_retention_s",
 	                                  VIZ_RETENTION_DEFAULT);
+	int cap = viz_cap_parse(jstr(root, "viz_capture"));
+	g_pol.viz_capture = cap < 0 ? VIZ_CAP_AUTO : cap;
 
 	g_pol.upstream_network = jbool(root, "upstream_network", 0);
 	jval *ups = jobj_get(root, "upstream_dns");
@@ -759,9 +770,11 @@ void pol_json_dump(sbuf *o)
 	          g_pol.prompt_timeout_ms,
 	          g_pol.on_timeout_allow ? "true" : "false");
 	sb_printf(o, "  \"dns_open_default\": %s,\n  \"learn_floor_s\": %lld,\n"
-	             "  \"cache_ttl_floor\": %lld,\n  \"viz_retention_s\": %d,\n",
+	             "  \"cache_ttl_floor\": %lld,\n  \"viz_retention_s\": %d,\n"
+	             "  \"viz_capture\": \"%s\",\n",
 	          g_pol.dns_open_default ? "true" : "false",
-	          g_pol.learn_floor_s, g_pol.cache_ttl_floor, g_pol.viz_retention_s);
+	          g_pol.learn_floor_s, g_pol.cache_ttl_floor, g_pol.viz_retention_s,
+	          viz_cap_name(g_pol.viz_capture));
 	sb_puts(o, "  \"upstream_dns\": [");
 	for (int i = 0; i < g_pol.n_upstream; i++) {
 		sb_puts(o, i ? ", \"" : "\"");

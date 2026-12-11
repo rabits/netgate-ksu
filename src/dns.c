@@ -662,6 +662,8 @@ static void viz_ans_cb(uint16_t type, uint8_t *ttlp, const uint8_t *rd,
 /* the lookup is finished: tell the network map how */
 static void viz_report(const pend_e *p, const uint8_t *buf, size_t len)
 {
+	if (!viz_recording()) /* the map is closed: skip the answer parse too */
+		return;
 	char srv[64] = "";
 	viz_dns_t d;
 	memset(&d, 0, sizeof d);

@@ -1319,6 +1319,7 @@ int main(int argc, char **argv)
 
 	printf("[network map history]\n");
 	{
+		g_pol.viz_capture = VIZ_CAP_ALWAYS; /* recording modes: next section */
 		viz_set_gate_lookup(test_gate_of_cookie);
 		long long T = now_ms() - 60000; /* frames in the past: the API clamps to now */
 		long long mono = now_ns();
@@ -1514,7 +1515,134 @@ int main(int argc, char **argv)
 		CHECK(strstr(js, "\"on\":true,\"retention_s\":600") && strstr(js, "\"flows\":[]"),
 		      "back on, history starts fresh");
 		free(js);
+		CHECK(viz_check() == 0, "flow table lists consistent (%d)", viz_check());
 		viz_set_gate_lookup(NULL);
+	}
+
+	printf("[network map recording modes]\n");
+	{
+		uint32_t z = 0;
+		struct ng_flags *fl;
+		js = api("config.set", "{\"viz_capture\":\"sometimes\"}", NULL);
+		CHECK(strstr(js, "\"ok\":false"), "unknown capture mode refused");
+		free(js);
+		js = api("config.set", "{\"viz_capture\":\"auto\"}", NULL);
+		free(js);
+		viz_tick(now_ms() + 2 * VIZ_LINGER_MS); /* nobody looked for two minutes */
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(!viz_recording() && fl && !fl->acct, "auto: no counting while the map is closed");
+		r = query(10102, "closed.example.com", 1, 3000);
+		js = api("viz", "{}", NULL);
+		CHECK(strstr(js, "\"capture\":\"auto\",\"recording\":true"),
+		      "opening the map starts recording (%s)", js);
+		CHECK(!strstr(js, "closed.example.com"), "nothing was recorded while it was closed");
+		free(js);
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(viz_recording() && fl && fl->acct == 1, "flags.acct = 1 while recording");
+		r = query(10102, "open.example.com", 1, 3000);
+		js = api("viz", "{}", NULL);
+		CHECK(strstr(js, "open.example.com") && strstr(js, "\"spans\":[["),
+		      "lookups recorded while open, recorded spans listed");
+		free(js);
+		pol_apply_bpf(); /* a policy rebuild rewrites flags */
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(fl && fl->acct == 1, "a policy rebuild keeps counting on");
+		viz_tick(now_ms() + VIZ_LINGER_MS + 1000);
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(!viz_recording() && fl && !fl->acct, "auto: stops a minute after the last look");
+		js = api("config.set", "{\"viz_capture\":\"always\"}", NULL);
+		free(js);
+		viz_tick(now_ms() + 3 * VIZ_LINGER_MS);
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(viz_recording() && fl && fl->acct == 1, "always: records with nobody looking");
+		char *ex = api("rules", NULL, NULL);
+		CHECK(strstr(ex, "\"viz_capture\": \"always\""), "mode saved with the policy");
+		free(ex);
+		js = api("config.set", "{\"viz_capture\":\"off\"}", NULL);
+		free(js);
+		viz_tick(now_ms());
+		js = api("viz", "{}", NULL);
+		fl = fake_bp_ptr("flags", &z);
+		CHECK(!viz_recording() && fl && !fl->acct && strstr(js, "\"on\":false") &&
+		      strstr(js, "\"capture\":\"off\""), "off: looking does not record (%s)", js);
+		free(js);
+	}
+
+	printf("[network map: full tables]\n");
+	{
+		g_pol.viz_capture = VIZ_CAP_ALWAYS;
+		long long T2 = now_ms() - 120000; /* frames in the past: the API clamps to now */
+		viz_tick(T2);
+		struct ng_flow_key k;
+		struct ng_flow v;
+		/* three reads of fresh flows: 8192 + 8192 fill the 16384 slots,
+		 * 4096 more must push out the 4096 quietest */
+		for (int round = 0; round < 3; round++) {
+			fake_bp_clear("flows");
+			int n = round < 2 ? NG_FLOW_MAX : NG_FLOW_MAX / 2;
+			for (int i = 0; i < n; i++) {
+				memset(&k, 0, sizeof k);
+				k.cookie = (uint64_t)(round + 1) * 100000 + (uint64_t)i;
+				k.raddr[0] = 10; k.raddr[1] = (uint8_t)round; k.raddr[2] = (uint8_t)(i >> 8); k.raddr[3] = (uint8_t)i;
+				k.rport = 443; k.proto = 6; k.fam = 4;
+				memset(&v, 0, sizeof v);
+				v.uid = 10101;
+				v.tx_bytes = 100;
+				v.tx_pkts = 1;
+				v.first_ns = v.last_ns = (uint64_t)now_ns();
+				fake_bp_append("flows", &k, &v);
+			}
+			viz_tick(T2 + 1000 * (round + 1));
+			CHECK(viz_check() == 0, "lists consistent after read %d (%d)", round + 1, viz_check());
+		}
+		char body[256];
+		js = api("viz", "{\"t0\":1,\"limit\":1}", NULL);
+		CHECK(strstr(js, "\"flows_kept\":16384"), "table full, never over (%.120s)", js);
+		free(js);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"limit\":1}", T2 + 2500, T2 + 3500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"flows\":4096,"), "the newest flows are in (%s)", strstr(js, "\"total\"") ? strstr(js, "\"total\"") : js);
+		free(js);
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"limit\":1}", T2 + 500, T2 + 1500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"flows\":4096,"), "half of the first read was pushed out (%.200s)", js);
+		free(js);
+
+		/* kernel without batch map ops: the walk gives the same */
+		fake_no_batch = 1;
+		fake_bp_clear("flows");
+		for (int i = 0; i < 10; i++) {
+			memset(&k, 0, sizeof k);
+			k.cookie = 900000 + (uint64_t)i;
+			k.raddr[0] = 10; k.raddr[1] = 9; k.raddr[3] = (uint8_t)i;
+			k.rport = 443; k.proto = 6; k.fam = 4;
+			memset(&v, 0, sizeof v);
+			v.uid = 10101;
+			v.tx_bytes = 7;
+			v.first_ns = v.last_ns = (uint64_t)now_ns();
+			fake_bp_append("flows", &k, &v);
+		}
+		viz_tick(T2 + 4000);
+		fake_no_batch = 0;
+		snprintf(body, sizeof body, "{\"t0\":%lld,\"t1\":%lld,\"limit\":1}", T2 + 3500, T2 + 4500);
+		js = api("viz", body, NULL);
+		CHECK(strstr(js, "\"total\":{\"tx\":70,\"rx\":0,\"drops\":0,\"refused\":0,\"flows\":10"),
+		      "fallback walk without batch ops (%.200s)", js);
+		free(js);
+		CHECK(viz_check() == 0, "lists consistent after the walk");
+
+		/* everything ages out: the sweep empties the table from its quiet end */
+		js = api("config.set", "{\"viz_retention_s\":60}", NULL);
+		free(js);
+		fake_bp_clear("flows");
+		viz_tick(T2 + 200000);
+		viz_tick(T2 + 200000 + 10000);
+		js = api("viz", "{\"t0\":1,\"limit\":1}", NULL);
+		CHECK(strstr(js, "\"flows_kept\":0,"), "aged-out flows swept (%.160s)", js);
+		free(js);
+		CHECK(viz_check() == 0, "lists consistent after the sweep");
+		js = api("config.set", "{\"viz_retention_s\":600,\"viz_capture\":\"auto\"}", NULL);
+		free(js);
 	}
 
 	printf("[DD chain]\n");

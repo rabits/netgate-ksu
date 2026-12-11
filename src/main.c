@@ -265,16 +265,33 @@ static int cmd_mapdump(void)
 	uint32_t z = 0;
 	int rc = bp_get("eq_wpos", &z, &w);
 	printf("eq_wpos rc=%d w=%llu\n", rc, (unsigned long long)w);
-	for (uint32_t ci = 0; ci < 4; ci++) {
-		uint64_t cv = 0;
-		if (bp_get("hcount", &ci, &cv) == 0)
-			printf("hcount[%u]=%llu\n", ci, (unsigned long long)cv);
+	/* per-CPU array: one u64 per possible CPU ("0-7" -> 8) */
+	int ncpu = 1;
+	char *pb;
+	size_t pl;
+	if (read_file("/sys/devices/system/cpu/possible", &pb, &pl) == 0) {
+		char *dash = strchr(pb, '-');
+		ncpu = dash ? atoi(dash + 1) + 1 : 1;
+		free(pb);
 	}
+	if (ncpu < 1 || ncpu > 1024)
+		ncpu = 1024;
+	uint64_t *cv = calloc((size_t)ncpu, sizeof *cv);
+	for (uint32_t ci = 0; cv && ci < 4; ci++) {
+		if (bp_get("hcount", &ci, cv) != 0)
+			continue;
+		unsigned long long sum = 0;
+		for (int c = 0; c < ncpu; c++)
+			sum += cv[c];
+		printf("hcount[%u]=%llu\n", ci, sum);
+	}
+	free(cv);
 	struct ng_flags fg;
 	memset(&fg, 0, sizeof fg);
 	rc = bp_get("flags", &z, &fg);
 	printf("flags rc=%d mode=%u default_allow=%u sys_allow=%u daemon_uid=%u\n",
 	       rc, fg.mode, fg.default_allow, fg.sys_allow, fg.daemon_uid);
+	printf("flags acct=%u (network map recording)\n", fg.acct);
 	for (unsigned i = 0; i < sizeof ms / sizeof ms[0]; i++) {
 		uint8_t k[64], nk[64];
 		int cnt = 0;
@@ -389,7 +406,7 @@ int main(int argc, char **argv)
 	if (argc >= 3 && !strcmp(argv[1], "dnsprobe"))
 		return cmd_dnsprobe(argv[2], argc > 3 ? argv[3] : "8.8.8.8");
 	if (argc >= 2 && !strcmp(argv[1], "version")) {
-		printf("netgated 2.0.0\n");
+		printf("netgated %s\n", NG_VERSION);
 		return 0;
 	}
 	if (argc >= 3 && !strcmp(argv[1], "sanitize")) {

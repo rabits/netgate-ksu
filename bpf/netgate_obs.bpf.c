@@ -115,8 +115,11 @@ int ng_egress(struct __sk_buff *ctx)
 		if (v < 0) {
 			fv = NG_FV_SYS; /* privileged, no rule: DD sys rows let it out */
 		} else {
-			maybe_emit(uid, fam, daddr, proto, dp,
-			           v ? NG_EV_ALLOW : NG_EV_DENY, rule, now, 0);
+			/* mid-stream drops only: allowed connections were reported
+			 * by the connect/sendmsg hooks, re-reporting every running
+			 * flow cost a throttle lookup per packet */
+			if (!v)
+				maybe_emit(uid, fam, daddr, proto, dp, NG_EV_DENY, rule, now, 0);
 			if (v) {
 				ctx->mark = NG_MARK(uid);
 				fv = NG_FV_ALLOW;
@@ -127,18 +130,24 @@ int ng_egress(struct __sk_buff *ctx)
 			}
 		}
 	}
-	flow_acct(sock_cookie(ctx), uid, fam, daddr, proto, dp, sp, ctx->len,
-	          ret ? NG_FL_TX : NG_FL_DROP, fv, rule, now);
+	if (f && f->acct)
+		flow_acct(sock_cookie(ctx), uid, fam, daddr, proto, dp, sp, ctx->len,
+		          ret ? NG_FL_TX : NG_FL_DROP, fv, rule, now);
 	return ret;
 }
 
 /* ---------------- cgroup ingress ----------------
  * Runs from sk_filter on the receiving socket, skb data at the network
- * header. Only counts; always returns 1. */
+ * header. Only counts, and only while the network map records
+ * (flags.acct); always returns 1. */
 
 SEC("cgroup/ingress")
 int ng_ingress(struct __sk_buff *ctx)
 {
+	u32 z = 0;
+	struct ng_flags *f = map_lookup(&flags, &z);
+	if (!f || !f->acct)
+		return 1;
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
 	u8 saddr[16];

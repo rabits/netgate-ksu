@@ -209,3 +209,13 @@ table.vt { width: 100%; border-collapse: collapse; font-size: .74rem; }
 .vback .ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vback-btn { min-height: 36px; padding: 6px 12px; white-space: nowrap; flex: none; }
 .vsvg-wrap svg { touch-action: manipulation; }
+/* map recording status */
+.vrec { margin-top: 6px; color: var(--muted); }
+.vrec-dot { color: #e7ecf3; animation: vrecblink 2s ease-in-out infinite; }
+@keyframes vrecblink { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .vrec-dot { animation: none; } }
+/* settings shadow indicators: wrap between items on narrow screens */
+#bindDots { flex-wrap: wrap; justify-content: flex-start; gap: 6px 18px; }
+.bdot { white-space: nowrap; }
+/* checkboxes keep their own size (the input rule above is for text fields) */
+input[type=checkbox] { width: auto; padding: 0; margin: 0 8px 0 0; vertical-align: middle; }

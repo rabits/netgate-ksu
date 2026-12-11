@@ -22,7 +22,7 @@ WEB = ROOT / "webroot"
 
 def build(tmp: Path) -> Path:
     exe = tmp / "uiserve"
-    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util"]
+    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util", "persist", "netdns", "viz"]
     cmd = ["cc", "-D_GNU_SOURCE", "-O1", "-g", "-w",
            f"-I{ROOT}/src", f"-I{ROOT}/bpf", f"-I{ROOT}/tests/unit",
            f'-DNG_RUNDIR="{tmp}"', f'-DNG_PACKAGES_LIST="{HERE}/packages.list"',
@@ -255,6 +255,10 @@ def check(port: int, out: Path) -> int:
             print("[monitor + prompt]")
             click("nav button[data-tab=monitor]"); wait(3)
             expect("sync.notes.example" in text("#promptList"), "prompt shown")
+            expect(c.js("!document.getElementById('vizView').classList.contains('hidden')"), "network map is the default view")
+            expect("Recording since" in text("#vizRec"), "opening the map starts recording: " + text("#vizRec"))
+            c.shot(out / "7_map.png")
+            click("#segLive"); wait()
             expect("blocked" in text("#monList") and "DNS" in text("#monList"), "live events")
             c.shot(out / "7_monitor.png")
             click('#promptList [data-r="host"][data-d="allow"]'); wait()

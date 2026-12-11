@@ -90,7 +90,8 @@
         <div class="vtip hidden" id="vizTlTip"></div>
       </div>
       <div class="row tight small muted"><span id="vizOld"></span><span id="vizWhen"></span><span>now</span></div>
-      <div class="hint">Drag or tap the strip to look back; the box marks the time the map shows. Upload is drawn above the line, download below (heights compressed so small traffic stays visible), red marks are blocked attempts.</div>
+      <div class="small vrec" id="vizRec"></div>
+      <div class="hint">Drag or tap the strip to look back; the box marks the time the map shows. Upload is drawn above the line, download below (heights compressed so small traffic stays visible), red marks are blocked attempts, hatched stretches were not recorded.</div>
       <div id="vizFocus" class="chips"></div>
     </div>
     <div class="vtiles" id="vizTiles"></div>
@@ -107,12 +108,19 @@
       <div class="hint">Tap an app, a destination or a part of netgate to see only its traffic and the details below. Tap it again, double-tap the map or press <b>All traffic</b> to see everything again. Line thickness grows with the amount (bytes for traffic, count for lookups and blocked attempts).</div>
     </div>
     <div id="vizDetail"></div>
-    <div class="card"><div class="row tight"><div><b>Keep history in memory</b>
-      <div class="hint">For pausing and rewinding. Nothing is written to disk; it is gone after a restart. Off stops recording.</div></div>
-      <select id="vizKeep" style="width:auto">
-        <option value="0">off</option><option value="300">5 min</option><option value="600">10 min</option>
-        <option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option>
-      </select></div></div>
+    <div class="card">
+      <div class="row tight"><div><b>Record traffic</b>
+        <div class="hint">Counting bytes costs a little on every packet, so by default the map records only while it is open and stops a minute after you leave it.</div></div>
+        <select id="vizCap" style="width:auto">
+          <option value="auto">while this map is open</option><option value="always">always</option><option value="off">off</option>
+        </select></div>
+      <div class="row tight" style="margin-top:10px"><div><b>Keep history in memory</b>
+        <div class="hint">For pausing and rewinding. Nothing is written to disk; it is gone after a restart.</div></div>
+        <select id="vizKeep" style="width:auto">
+          <option value="300">5 min</option><option value="600">10 min</option>
+          <option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option>
+        </select></div>
+    </div>
   </div>
 </section>
 
@@ -283,8 +291,10 @@
       and use <b>Export</b> as a backup before experiments.</li>
       <li><b>Monitor → Map</b> draws who sends and receives how much, through the DNS gate or the
       firewall, and where to. Pause it, drag the timeline strip to look back, tap any app or
-      destination to see only its connections and lookups. The history stays in memory only
-      (10 min by default, set at the bottom of that page).</li>
+      destination to see only its connections and lookups (tap it again, double-tap the map or
+      press <b>All traffic</b> to go back). By default it records only while the map is open and
+      stops a minute after you leave it; set <b>Record traffic</b> to “always” at the bottom of that page to
+      keep recording. The history stays in memory only (10 min by default).</li>
     </ol>
 
     <h3>Rule kinds</h3>

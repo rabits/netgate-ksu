@@ -7,24 +7,35 @@ authoritative layer** plus an iptables (`DD` chain) fail-closed net. Loaded by
 BakaSU after GhostLock late-load (`autostart.sh`), or manually via Module
 Action → Start.
 
-![Screenshot WebUI Apps](docs/screenshot_01.jpg)
-![Screenshot WebUI Status](docs/screenshot_02.jpg)
-![Screenshot WebUI Monitor](docs/screenshot_03.jpg)
+| Status | Apps | Monitor → Live |
+|---|---|---|
+| ![WebUI Status](docs/screenshot_02.jpg) | ![WebUI Apps](docs/screenshot_01.jpg) | ![WebUI Monitor, live events](docs/screenshot_03.jpg) |
+| **Monitor → Map** | **Map, one app in focus** | **Settings** |
+| ![WebUI network map](docs/screenshot_04.jpg) | ![WebUI network map focused on one app](docs/screenshot_05.jpg) | ![WebUI Settings](docs/screenshot_06.jpg) |
+
+All screenshots are of the real phone (v3.0.0, idle, default deny). Apps
+comes from the SU app's WebView (app icons and names come from its API); the
+others from the daemon's loopback HTTP page in a browser.
 
 ## Data-flow guarantee
 
 ```
 app connect/sendto/recvfrom/egress
   ├─ cgroup/connect4|6, sendmsg4|6   hook: policy, DNS→127.0.0.1:53 redirect,
-  │                                  EPERM feedback, monitor events   [BPF #1]
+  │                                  EPERM feedback, monitor events;
+  │                                  ::ffff:a.b.c.d judged by IPv4
+  │                                  rules (java.net sockets)         [BPF #1]
   ├─ cgroup/recvmsg4|6               gate replies carry the server the app
   │                                  asked as source (dnsnat)         [BPF #1]
   ├─ cgroup/egress                   per-packet decision by SOCKET uid,
   │                                  mark 0x4Exxxxxx on allow, DNS
-  │                                  src-port→uid attribution, bytes
-  │                                  sent/dropped per flow            [BPF #2]
-  └─ cgroup/ingress                  bytes received per flow (counts
-                                     only, never drops)               [BPF #2]
+  │                                  src-port→uid attribution, events
+  │                                  for mid-stream drops; bytes sent/
+  │                                  dropped per flow while the map
+  │                                  records                          [BPF #2]
+  └─ cgroup/ingress                  bytes received per flow while the
+                                     map records (counts only, never
+                                     drops)                           [BPF #2]
 netfilter OUTPUT
   ├─ DD anchor (jump, inserted before netd chains, re-inserted by watchdog)
   └─ DD chain: lo | killed apps DROP | established | plumbing (dhcp,
@@ -131,18 +142,108 @@ mode dots run along the lines in the direction the data goes.
   lookups (verdict, answered by cache / which server / refused, latency,
   addresses) and what was blocked and by which part. Tap a row for the
   details of one connection or lookup.
-* **Keep history in memory** (bottom of the page; policy `viz_retention_s`,
-  default 10 min, max 60, 0 = off). History lives only in the daemon's
-  memory and is gone after a restart.
+* **Record traffic** (bottom of the page; policy `viz_capture`):
+  * `auto` (default) — records only while the map is open: opening it
+    starts recording, and it stops one minute after the last look
+    (`VIZ_LINGER_MS`). The status line under the timeline says since when.
+  * `always` — records with nobody looking, so the history is there when
+    you open the map.
+  * `off` — never records; the map stays empty.
 
-How it is measured: the BPF hooks count every non-loopback packet per socket
-and remote endpoint in the `flows` LRU map (egress: sent / dropped; ingress:
-received; connect/sendmsg: refused attempts). netgated reads the map once a
-second (`viz.c`) and keeps per-second deltas in bounded rings (16384 flows,
-262144 records, 8192 lookups; when full, the oldest seconds go first). The
-DNS gate reports every finished lookup with its route. `netgated ctl viz
+  Stretches that were not recorded are hatched on the timeline. Recording
+  switches byte counting in the BPF programs on and off (`flags.acct`);
+  the firewall decisions never read it, so protection is the same in every
+  mode.
+* **Keep history in memory** (policy `viz_retention_s`, default 10 min,
+  max 60, 0 = off). History lives only in the daemon's memory and is gone
+  after a restart; with nothing recorded and the history aged out the
+  daemon frees it.
+
+How it is measured: while recording, the BPF hooks count every non-loopback
+packet per socket and remote endpoint in the `flows` LRU map (egress: sent /
+dropped; ingress: received; connect/sendmsg: refused attempts). netgated
+reads the map once a second with one `BPF_MAP_LOOKUP_BATCH` call (an entry
+walk on kernels without batch ops), deletes idle entries in one batch, and
+keeps per-second deltas in bounded rings (16384 flows — when full, the flow
+quiet the longest goes; 262144 records — the oldest seconds go first; 8192
+lookups). The DNS gate reports every finished lookup with its route. `netgated ctl viz
 '{"t0":-60000,"pkg":"org.fdroid.fdroid","series":true}'` returns the same
 data as JSON (`t0`/`t1` wall-clock ms, a negative `t0` is relative to now).
+
+## Performance
+
+Measured on the phone (Honor Magic V5, SM8750, 8 cores, kernel 6.6) with
+`tests/device/ngbench.c` (static aarch64, developer tool: not in the
+module) and a static iperf3 3.18. The test app was an unused uid with
+temporary allow rules (expiring, removed afterwards); protection stayed on
+the whole time. Phone on 2.4 GHz Wi-Fi, iperf3 server on a PC behind the
+router. "v2.0.0" is the previous release, measured the same way the same day.
+
+**Per packet** — `ngbench testrun`: the real egress/ingress code (built
+with `skb_load_bytes`, because `BPF_PROG_TEST_RUN` on this kernel gives
+cgroup programs no direct packet access) into private maps,
+`BPF_PROG_TEST_RUN` 2M × 1514-byte TCP packets, best of 5, minus an empty
+program. ns per packet:
+
+| Packet of an app that is … | v2.0.0 | v3.0.0, map closed | v3.0.0, map recording |
+|---|---|---|---|
+| allowed by a learned DNS answer (exact row) | 156 | **97** | 136 |
+| in allow mode (every lookup misses first) | 179 | **115** | 157 |
+| denied (packet dropped) | 193 | **150** | — |
+| system uid without a rule | 151 | **111** | — |
+| allow mode + 1000 subnet rules | 282 | **212** | — |
+| allow mode + 30000 rows + 4000 subnets | 291 | **220** | — |
+| ingress (any received packet) | 100 | **2** | 102 |
+
+Exact rows are hash lookups: 0, 1000 or 30000 of them cost the same. Subnet
+rules use an LPM trie: with a thousand subnet rules in the policy a packet
+costs ~0.1 µs more.
+
+**Real traffic** — `ngbench progstats`: kernel run statistics of every
+program on netgate's hooks, switched on only for the measurement
+(`BPF_ENABLE_STATS`). "BPF" is all of netgate's programs together, in % of
+one core:
+
+| Test | v2.0.0 | v3.0.0, map closed | v3.0.0, map recording |
+|---|---|---|---|
+| idle, 20 s | 0.62 ms BPF | 0.68 ms BPF | — |
+| Wi-Fi upload, iperf3 10 s | 29.1 Mbit/s, BPF 0.16 % | 26.0 Mbit/s, BPF 0.09 % | 26.3 Mbit/s, BPF 0.18 % |
+| Wi-Fi download | 38.0 Mbit/s, BPF 0.23 % | 42.0 Mbit/s, BPF 0.13 % | 39.7 Mbit/s, BPF 0.26 % |
+| TCP to the phone's own IP | 34.4 Gbit/s, BPF 4.8 % | 35.2 Gbit/s, BPF 2.6 % | 34.4 Gbit/s, BPF 4.5 % |
+| UDP 64-byte datagrams, own IP | ~90k pkt/s, BPF 3.9 % | 96.6k pkt/s, BPF 2.1 % | 92.6k pkt/s, BPF 3.6 % |
+| TCP connect + close loop | 14951/s, p50 28 µs, p99 97 µs | 16040/s, p50 26 µs, p99 96 µs | 15226/s, p50 27 µs, p99 109 µs |
+| DNS through the gate, 1 in flight | 19268/s, p50 41 µs | 24763/s, p50 34 µs | 19183/s, p50 40 µs |
+| DNS through the gate, 16 in flight | 37725/s, p50 341 µs | 44290/s, p50 298 µs | 42615/s, p50 302 µs |
+
+Wi-Fi throughput differences between runs are radio noise; netgate's
+share of it is a fraction of a percent of one core. The loopback TCP and
+UDP runs are the worst case: about 100k packets per second through both
+hooks (loopback TCP sends 64 KB segments, hence the Gbit/s).
+
+**The daemon** (netgated CPU from `/proc/<pid>/stat`; v2.0.0 always
+counted and read the flows map):
+
+| | v2.0.0 | v3.0.0, map closed | v3.0.0, map recording |
+|---|---|---|---|
+| during 8 s of 15k connections/s | 4200 ms | 20 ms | **70 ms** |
+| idle, after such a burst | 690 ms / 10 s | 40 ms / 10 s | 150 ms / 10 s |
+| per DNS query | ~13 µs | ~10 µs | ~11 µs |
+| reading a full flows map (8192 entries) | 8.3 ms | — | 0.87 ms |
+
+The bottleneck in v2.0.0 was the network map: it read the kernel's flows map
+with two syscalls per entry, every second, and evicted flows by scanning the
+whole table: during a connection burst that took half a core. v3.0.0
+reads it in one batch call, keeps its flows on a recency list (O(1)
+eviction), and by default counts nothing while the map is closed.
+
+**DNS rules** — how long the gate takes to check one lookup against the
+policy, by apps with host rules × rules each (build host, x86-64; the
+daemon now caches each app's uid instead of looking it up per app):
+
+| Apps × hosts | 1 × 3 | 10 × 10 | 50 × 20 | 100 × 50 | 300 × 30 | 300 × 100 |
+|---|---|---|---|---|---|---|
+| v2.0.0, µs | 0.08 | 0.58 | 6.4 | 27 | 219 | 226 |
+| v3.0.0, µs | 0.09 | 0.19 | 0.53 | 1.1 | 2.1 | 2.7 |
 
 ## Airplane persistence
 
@@ -305,6 +406,7 @@ On start the daemon detaches stale sets the same way after attaching its own.
 | unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, API replies (validated as JSON), ASan+UBSan |
 | WebUI | build host | `python3 tests/ui/preview.py check` — real `app.js` against a seeded backend (`tests/ui/uiserve.c`) in headless Chromium; screenshots in `tests/ui/out`. `serve` instead of `check` for a browsable preview |
 | device | phone + ESP32 probe | `python3 tests/device/run_tests.py [--stage manual\|installed]` |
+| performance | phone | `tests/device/ngbench.c` (build it with the NDK like `netgated`; usage at the top of the file) — see [Performance](#performance) |
 
 The device suite drives the ESP32 from `firewalls/wifi-firewall-probe`
 (`/dev/ttyUSB0`, console commands only — nothing is saved on the board): it
@@ -336,6 +438,28 @@ adb shell su -c 'iptables -S OUTPUT | head -2'        # first jump: -A OUTPUT -j
 adb shell su -c 'ls /sys/fs/bpf/netgate'               # pinned maps + progs
 adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgated
 ```
+
+## Release notes
+
+**3.0.0**
+* Network map records only while it is open by default (`viz_capture`:
+  auto / always / off); the BPF programs count bytes only while it records.
+  Not-recorded stretches are hatched on the timeline.
+* Faster map reads: one batch syscall per second, O(1) eviction, idle
+  kernel entries deleted in one batch; memory is freed when nothing is
+  recorded.
+* Egress no longer re-reports allowed packets of running flows (connect /
+  sendmsg already did); hook counters are per-CPU.
+* DNS rule matching caches app uids (300 apps × 100 hosts: 226 → 2.7 µs).
+* Fix: IPv4 addresses written as `::ffff:a.b.c.d` (every `java.net` socket
+  on Android is AF_INET6) were checked against IPv6 rules, so IPv4 allow
+  rules never matched them and such connections were refused.
+* Fix: the map never loaded in a plain browser (the loopback HTTP page did
+  not serve `viz.js`).
+* Map: tap the focused item again, double-tap the map or press
+  **◀ All traffic** to leave a focus.
+* Settings shadow indicators wrap on narrow screens; checkboxes no longer
+  stretch across the row.
 
 ## Known coverage limits (v1)
 

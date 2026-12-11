@@ -81,11 +81,16 @@
       const r = await ctl('viz', body);
       if (seq !== V.reqSeq) return; /* a newer request is under way */
       if (!r || !r.ok) { showOff(r && r.error ? 'error: ' + r.error : 'no data from netgated'); return; }
-      if (!r.on) { showOff('History is off — choose how long to keep it at the bottom of this page.'); syncKeep(r.retention_s); return; }
+      syncKeep(r);
+      if (!r.on) {
+        showOff(r.capture === 'off' || !r.retention_s
+          ? 'Recording is off — choose when to record at the bottom of this page.'
+          : 'Starting to record…');
+        return;
+      }
       V.data = r;
       V.dataAt = Date.now();
       if (r.series) { V.series = r.series; V.seriesAt = Date.now(); }
-      syncKeep(r.retention_s);
       fetchLabels((r.apps || []).map(a => a.pkg));
       render();
     } finally {
@@ -98,10 +103,26 @@
     $('vizSvg').innerHTML = '';
     $('vizTl').innerHTML = '';
     $('vizDetail').innerHTML = '';
+    $('vizRec').textContent = '';
   }
-  function syncKeep(s) {
-    const sel = $('vizKeep');
-    if (document.activeElement !== sel) sel.value = String(s || 0);
+  function syncKeep(r) {
+    const keep = $('vizKeep'), cap = $('vizCap');
+    if (document.activeElement !== keep && r.retention_s) keep.value = String(r.retention_s);
+    if (document.activeElement !== cap) cap.value = r.retention_s ? (r.capture || 'auto') : 'off';
+    $('vizRec').innerHTML = !r.recording ? ''
+      : r.capture === 'always' ? '<span class="vrec-dot">●</span> Recording all the time'
+      : `<span class="vrec-dot">●</span> Recording since ${fmtTime(r.rec_since)}, only while this map is open (stops ${fmtSpan((r.linger_s || 60) * 1000)} after you leave it)`;
+  }
+  /* stretches of the history that were not recorded (the map was closed) */
+  function gaps(tmin, tmax) {
+    const sp = (V.data && V.data.spans) || [], out = [];
+    let t = tmin;
+    for (const [a, b] of sp) {
+      if (a - t > 2500) out.push([t, a]);
+      t = Math.max(t, b);
+    }
+    if (V.data && !V.data.recording && tmax - t > 2500) out.push([t, tmax]);
+    return out.filter(([a, b]) => b > tmin && a < tmax);
   }
 
   /* ---------- model ---------- */
@@ -433,6 +454,11 @@
     const mx = Math.sqrt(Math.max(1, ...s.tx, ...s.rx));
     const up = s.tx.map((v, i) => `${x(i).toFixed(1)},${(mid - amp * Math.sqrt(v) / mx).toFixed(1)}`);
     const dn = s.rx.map((v, i) => `${x(i).toFixed(1)},${(mid + amp * Math.sqrt(v) / mx).toFixed(1)}`);
+    const defs = el('defs', {}, svg), pat = el('pattern', { id: 'vizHatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, defs);
+    el('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: '#3a4658', 'stroke-width': 2 }, pat);
+    V.tl.gaps = gaps(tmin, tmax);
+    for (const [a, b] of V.tl.gaps)
+      el('rect', { x: Math.max(0, tx2x(a)), y: 0, width: Math.max(1, Math.min(W, tx2x(b)) - Math.max(0, tx2x(a))), height: H, fill: 'url(#vizHatch)' }, svg);
     el('line', { x1: 0, y1: mid, x2: W, y2: mid, stroke: '#474747', 'stroke-width': 1 }, svg);
     el('polygon', { points: `${x(0)},${mid} ${up.join(' ')} ${x(n - 1)},${mid}`, fill: C.up, 'fill-opacity': 0.75 }, svg);
     el('polygon', { points: `${x(0)},${mid} ${dn.join(' ')} ${x(n - 1)},${mid}`, fill: C.down, 'fill-opacity': 0.75 }, svg);
@@ -464,8 +490,10 @@
     const cross = $('vizTlCross');
     if (cross) { const xx = px * V.tl.W / b.width; cross.setAttribute('x1', xx); cross.setAttribute('x2', xx); }
     const tip = $('vizTlTip');
-    tip.textContent = `${fmtTime(s.t0 + i * s.step)}  ↑${fmtRate(s.tx[i], s.step / 1000)}  ↓${fmtRate(s.rx[i], s.step / 1000)}` +
-                      `${s.dns[i] ? `  ${plural(s.dns[i], 'lookup')}` : ''}${s.blocked[i] ? `  ⛔${s.blocked[i]}` : ''}`;
+    const gap = (V.tl.gaps || []).some(([a, b]) => t >= a && t <= b);
+    tip.textContent = gap ? `${fmtTime(t)}  not recorded (the map was closed)`
+      : `${fmtTime(s.t0 + i * s.step)}  ↑${fmtRate(s.tx[i], s.step / 1000)}  ↓${fmtRate(s.rx[i], s.step / 1000)}` +
+        `${s.dns[i] ? `  ${plural(s.dns[i], 'lookup')}` : ''}${s.blocked[i] ? `  ⛔${s.blocked[i]}` : ''}`;
     tip.classList.remove('hidden');
     tip.style.left = Math.min(Math.max(0, px - 90), b.width - 200) + 'px';
   }
@@ -774,9 +802,21 @@
     $('vizKeep').onchange = async e => {
       const s = +e.target.value;
       const r = await ctl('config.set', { viz_retention_s: s });
-      toast(r.ok ? (s ? `keeping ${fmtSpan(s * 1000)} of history in memory` : 'history off') : 'failed: ' + r.error);
+      toast(r.ok ? `keeping ${fmtSpan(s * 1000)} of history in memory` : 'failed: ' + r.error);
       V.series = null;
       setTimeout(() => load(true), 1200);
+    };
+    $('vizCap').onchange = async e => {
+      const c = e.target.value;
+      /* history length 0 was the old "off": give it a length again */
+      const body = { viz_capture: c };
+      if (c !== 'off' && !(V.data && V.data.retention_s)) body.viz_retention_s = +$('vizKeep').value || 600;
+      const r = await ctl('config.set', body);
+      toast(!r.ok ? 'failed: ' + r.error
+        : c === 'off' ? 'recording off, history dropped'
+        : c === 'always' ? 'recording all the time' : 'recording only while the map is open');
+      V.series = null;
+      setTimeout(() => load(true), 600);
     };
     let rz = 0;
     window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => V.data && render(), 200); });

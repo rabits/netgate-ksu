@@ -13,7 +13,6 @@
 #include <errno.h>
 #include <unistd.h>
 
-#define NG_VERSION "2.0.0"
 
 daemon_state g_d = {
 	.policy_path = NG_RUNDIR "/policy.json",
@@ -548,7 +547,14 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 				reply_err(o, "viz_retention_s must be 0..3600");
 				goto out;
 			}
+			const char *vc = jstr(j, "viz_capture");
+			int cap = vc ? viz_cap_parse(vc) : g_pol.viz_capture;
+			if (cap < 0) {
+				reply_err(o, "viz_capture must be auto|always|off");
+				goto out;
+			}
 			g_pol.viz_retention_s = vr;
+			g_pol.viz_capture = cap;
 			int un = jbool(j, "upstream_network", g_pol.upstream_network);
 			if (un != g_pol.upstream_network) {
 				g_pol.upstream_network = un;

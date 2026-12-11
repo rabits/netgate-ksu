@@ -344,7 +344,7 @@ int main(void)
 	reset();
 	{
 		u32 z = 0;
-		struct ng_flags ef = { .mode = NG_MODE_ENFORCE };
+		struct ng_flags ef = { .mode = NG_MODE_ENFORCE, .acct = 1 };
 		h_update(&flags, &z, &ef, 0);
 	}
 	fake_uid = 10265;
@@ -480,6 +480,66 @@ int main(void)
 		      "v6 flow keyed by the full address");
 		CHECK(sizeof(struct ng_flow_key) == 32 && sizeof(struct ng_flow) == 64,
 		      "uapi sizes (daemon and BPF agree)");
+	}
+
+	printf("[IPv4-mapped IPv6 (java.net sockets)]\n");
+	{
+		fake_uid = 10300;
+		fake_cookie = 400;
+		put4(10300, "198.51.100.7", NG_ACT_ALLOW, 0, 0, 21, 0);
+		struct ng_addr_ctx m = ctx6("::ffff:198.51.100.7", 443);
+		m.protocol = 6;
+		m.type = SOCK_STREAM;
+		CHECK(ng_connect6(&m) == 1, "IPv4 rule allows the same address written ::ffff:a.b.c.d");
+		m = ctx6("::ffff:198.51.100.8", 443);
+		m.protocol = 6;
+		m.type = SOCK_STREAM;
+		CHECK(ng_connect6(&m) == 0, "no IPv4 rule: still refused");
+		struct ng_flow_key k;
+		u32 a = ip4("198.51.100.8");
+		memset(&k, 0, sizeof k);
+		k.cookie = 400;
+		memcpy(k.raddr, &a, 4);
+		k.rport = 443;
+		k.proto = 6;
+		k.fam = 4;
+		struct ng_flow *fl = h_lookup(&flows, &k);
+		CHECK(fl && fl->refused == 1, "the refusal is counted as IPv4, like egress sees it");
+		m = ctx6("::ffff:127.0.0.1", 8080);
+		m.protocol = 6;
+		m.type = SOCK_STREAM;
+		CHECK(ng_connect6(&m) == 1, "::ffff:127.0.0.1 is loopback");
+		m = ctx6("::ffff:198.51.100.7", 443);
+		CHECK(ng_sendmsg6(&m) == 1, "sendto through a dual-stack UDP socket too");
+		put_ua(10300, NG_ACT_KILL, 0);
+		m = ctx6("::ffff:198.51.100.7", 443);
+		m.protocol = 6;
+		CHECK(ng_connect6(&m) == 0, "a killed app stays cut off");
+		m = ctx6("::ffff:8.8.8.8", 53);
+		fake_cookie = 401;
+		CHECK(ng_connect6(&m) == 1 && v6eq(m.user_ip6, "::1"), "DNS through it still goes to the gate");
+	}
+
+	printf("[counting only while the map records]\n");
+	{
+		u32 z = 0;
+		struct ng_flags ef = { .mode = NG_MODE_ENFORCE, .acct = 0 };
+		h_update(&flags, &z, &ef, 0);
+		fake_uid = 10301;
+		fake_cookie = 500;
+		struct ng_addr_ctx c0 = ctx4("203.0.113.77", 443);
+		c0.protocol = 6;
+		CHECK(ng_connect4(&c0) == 0, "refused as before");
+		struct ng_flow_key k;
+		u32 a = ip4("203.0.113.77");
+		memset(&k, 0, sizeof k);
+		k.cookie = 500;
+		memcpy(k.raddr, &a, 4);
+		k.rport = 443;
+		k.proto = 6;
+		k.fam = 4;
+		CHECK(!h_lookup(&flows, &k), "flags.acct = 0: no flow entry for the refusal");
+		CHECK(sizeof(struct ng_flags) == 20, "ng_flags carries acct (daemon and BPF agree)");
 	}
 
 	reset();

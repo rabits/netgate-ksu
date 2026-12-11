@@ -54,6 +54,9 @@ struct ng_flags {
 	__u32 default_allow;/* 1 = allow-by-default for app uids  */
 	__u32 sys_allow;    /* 1 = privileged uids (<10000) without
 	                     *     a rule are allowed ("system" mode) */
+	__u32 acct;         /* 1 = count bytes per flow (the network
+	                     *     map is recording); counting only,
+	                     *     verdicts never read it            */
 };
 
 struct ng_key4 {

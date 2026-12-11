@@ -101,8 +101,10 @@ SEC("maps") struct bpf_map_def flows = {
 	.type = BPF_MAP_TYPE_LRU_HASH, .key_size = sizeof(struct ng_flow_key),
 	.value_size = sizeof(struct ng_flow), .max_entries = NG_FLOW_MAX,
 };
+/* hook invocation counters (diagnostics, `netgated mapdump`): one slot per
+ * CPU, so cores never fight over one cache line on every packet */
 SEC("maps") struct bpf_map_def hcount = {
-	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(u32),
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY, .key_size = sizeof(u32),
 	.value_size = sizeof(u64), .max_entries = 4,
 };
 /* egress fills: client src-port -> socket uid, for gate-side DNS

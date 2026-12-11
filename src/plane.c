@@ -212,6 +212,7 @@ void bp_set_flags(void)
 	f.default_allow = g_pol.app_default == ACT_ALLOW;
 	app_rule *sys = pol_app_find("system");
 	f.sys_allow = sys && sys->has_def && sys->def == ACT_ALLOW;
+	f.acct = (uint32_t)viz_recording(); /* per-flow counting only while the map records */
 	if (bp_update("flags", &z, &f))
 		ng_log("bpf: flags write failed: %s", strerror(errno));
 }

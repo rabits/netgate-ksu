@@ -4,6 +4,14 @@
  * so the WebUI can pause, rewind and drill into one app or destination.
  * Nothing here is written to disk.
  *
+ * When it records (policy viz_capture): "auto" = while the WebUI map is
+ * open (a viz API call in the last VIZ_LINGER_MS), "always", or "off".
+ * Recording drives flags.acct: without it the BPF programs skip the per-flow
+ * counting and this file reads nothing, so a closed map costs nothing. The
+ * recorded stretches are kept as spans so the timeline can tell "nothing
+ * happened" from "nothing was recorded". Memory is given back once the
+ * last recorded second has aged out of the retention window.
+ *
  * Sources:
  *   flows map (BPF)  per socket + remote endpoint: bytes and packets each
  *                    way, dropped packets, refused connects (struct
@@ -33,15 +41,16 @@
 #define POLL_MS    1000
 #define SWEEP_MS   10000
 #define KIDLE_NS   60000000000LL    /* drop kernel entries idle 60 s     */
-#define DEL_PER_POLL 128
 #define SERIES_MAX 600
+#define SPAN_CAP   64               /* recorded stretches remembered     */
 
 typedef struct {
 	struct ng_flow_key k;
 	uint32_t uid, rule_id;
 	uint16_t lport, gen;
 	uint8_t used, verdict, gate, host_tries;
-	int hnext;
+	int hnext;                       /* hash chain; free list when unused */
+	int lprev, lnext;                /* recency list, most recent first   */
 	uint64_t kfirst;                 /* kernel first_ns (a new entry under
 	                                    the same key restarts its counters) */
 	uint64_t ktx, krx;               /* kernel counters at the last read  */
@@ -85,7 +94,10 @@ typedef struct {
 
 static vflow *vf;
 static int hhead[VF_HB];
-static int n_used, alloc_cursor;
+static int n_used;
+static int lru_head = -1, lru_tail = -1, free_head = -1;
+static struct ng_flow_key *bk, *bdel; /* one read of the kernel map */
+static struct ng_flow *bv;
 static vrec *vr;
 static uint64_t vr_n;                /* records ever written */
 static vframe fr[VFR_CAP];
@@ -96,7 +108,11 @@ static vagg *agg;
 static int *touched;
 static long long last_poll, last_sweep, last_poll_ns;
 static uint64_t polls;
-static int live;                     /* buffers allocated, recording */
+static int live;                     /* buffers allocated (history exists) */
+static int rec;                      /* recording now: flags.acct = 1      */
+static long long rec_since, last_view_ms;
+static struct { long long t0, t1; } span[SPAN_CAP];
+static int span_head, span_n;        /* ring: span_head = next write */
 static int (*cookie_gate)(uint64_t) = dns_upstream_of_cookie;
 
 /* ---------- lifecycle ---------- */
@@ -108,25 +124,39 @@ static void viz_free(void)
 	free(vd);
 	free(agg);
 	free(touched);
+	free(bk);
+	free(bv);
+	free(bdel);
 	vf = NULL;
 	vr = NULL;
 	vd = NULL;
 	agg = NULL;
 	touched = NULL;
+	bk = bdel = NULL;
+	bv = NULL;
 	live = 0;
 }
 
 void viz_clear(void)
 {
-	if (vf)
+	if (vf) {
 		memset(vf, 0, sizeof(vflow) * VF_MAX);
+		for (int s = 0; s < VF_MAX; s++)
+			vf[s].hnext = s + 1 < VF_MAX ? s + 1 : -1;
+	}
+	free_head = vf ? 0 : -1;
+	lru_head = lru_tail = -1;
 	for (int i = 0; i < VF_HB; i++)
 		hhead[i] = -1;
 	n_used = 0;
-	alloc_cursor = 0;
 	vr_n = 0;
 	fr_head = fr_n = 0;
 	vd_head = vd_n = 0;
+	span_head = span_n = 0;
+	if (rec) { /* keep recording: a fresh span from here */
+		span[0].t0 = span[0].t1 = now_ms();
+		span_head = span_n = 1;
+	}
 	polls = 0;
 }
 
@@ -137,7 +167,10 @@ static int viz_alloc(void)
 	vd = calloc(VDNS_CAP, sizeof *vd);
 	agg = calloc(VF_MAX, sizeof *agg);
 	touched = calloc(VF_MAX, sizeof *touched);
-	if (!vf || !vr || !vd || !agg || !touched) {
+	bk = calloc(NG_FLOW_MAX, sizeof *bk);
+	bv = calloc(NG_FLOW_MAX, sizeof *bv);
+	bdel = calloc(NG_FLOW_MAX, sizeof *bdel);
+	if (!vf || !vr || !vd || !agg || !touched || !bk || !bv || !bdel) {
 		ng_log("viz: out of memory, network map off");
 		viz_free();
 		return -1;
@@ -178,6 +211,37 @@ static int vf_find(const struct ng_flow_key *k)
 	return -1;
 }
 
+/* recency list: every flow with new traffic moves to the head, so the
+ * tail is the flow quiet the longest (evicted first when the table is
+ * full, swept first when it has aged out). O(1) instead of a scan of all
+ * VF_MAX slots per new flow, which ate half a core in connection bursts. */
+static void lru_remove(int s)
+{
+	vflow *f = &vf[s];
+	if (f->lprev >= 0) vf[f->lprev].lnext = f->lnext; else lru_head = f->lnext;
+	if (f->lnext >= 0) vf[f->lnext].lprev = f->lprev; else lru_tail = f->lprev;
+	f->lprev = f->lnext = -1;
+}
+
+static void lru_push(int s)
+{
+	vf[s].lprev = -1;
+	vf[s].lnext = lru_head;
+	if (lru_head >= 0)
+		vf[lru_head].lprev = s;
+	lru_head = s;
+	if (lru_tail < 0)
+		lru_tail = s;
+}
+
+static void lru_touch(int s)
+{
+	if (lru_head != s) {
+		lru_remove(s);
+		lru_push(s);
+	}
+}
+
 static void vf_unlink(int s)
 {
 	int *pp = &hhead[khash(&vf[s].k)];
@@ -185,25 +249,19 @@ static void vf_unlink(int s)
 		pp = &vf[*pp].hnext;
 	if (*pp == s)
 		*pp = vf[s].hnext;
+	lru_remove(s);
 	vf[s].used = 0;
+	vf[s].hnext = free_head;
+	free_head = s;
 	n_used--;
 }
 
 static int vf_alloc(const struct ng_flow_key *k)
 {
-	int s = -1;
-	for (int i = 0; i < VF_MAX && s < 0; i++) {
-		int c = (alloc_cursor + i) % VF_MAX;
-		if (!vf[c].used)
-			s = c;
-	}
-	if (s < 0) { /* full: the stalest flow goes */
-		for (int i = 0; i < VF_MAX; i++)
-			if (s < 0 || vf[i].last_ms < vf[s].last_ms)
-				s = i;
-		vf_unlink(s);
-	}
-	alloc_cursor = s + 1;
+	if (free_head < 0) /* full: the flow quiet the longest goes */
+		vf_unlink(lru_tail);
+	int s = free_head;
+	free_head = vf[s].hnext;
 	uint16_t gen = (uint16_t)(vf[s].gen + 1);
 	memset(&vf[s], 0, sizeof vf[s]);
 	vf[s].gen = gen;
@@ -212,6 +270,7 @@ static int vf_alloc(const struct ng_flow_key *k)
 	uint32_t b = khash(k);
 	vf[s].hnext = hhead[b];
 	hhead[b] = s;
+	lru_push(s);
 	n_used++;
 	return s;
 }
@@ -298,6 +357,7 @@ static void account(const struct ng_flow_key *k, const struct ng_flow *v,
 	if (!(tx | rx | txp | rxp | dr | rf))
 		return;
 	f->last_ms = pc->now;
+	lru_touch(s);
 	f->ttx += tx;
 	f->trx += rx;
 	f->ttxp += txp;
@@ -343,25 +403,39 @@ static void trim(long long now)
 	}
 }
 
+/* the whole kernel map in one batch read (or the old two-syscalls-per-entry
+ * walk where the kernel has no batch ops) */
+static int read_flows(void)
+{
+	int n = bp_dump("flows", bk, bv, NG_FLOW_MAX, sizeof *bk, sizeof *bv);
+	if (n >= 0)
+		return n;
+	struct ng_flow_key k, nk;
+	int have = bp_next("flows", NULL, &nk) == 0;
+	n = 0;
+	for (int guard = 0; have && guard < NG_FLOW_MAX * 2 && n < NG_FLOW_MAX; guard++) {
+		k = nk;
+		have = bp_next("flows", &k, &nk) == 0;
+		if (bp_get("flows", &k, &bv[n]) == 0)
+			bk[n++] = k;
+	}
+	return n;
+}
+
 static void poll_flows(long long now)
 {
 	long long mono = now_ns();
 	pollctx pc = { .now = now, .r0 = vr_n };
-	struct ng_flow_key k, nk, dels[DEL_PER_POLL];
-	struct ng_flow v;
-	int nd = 0;
-	int have = bp_next("flows", NULL, &nk) == 0;
-	for (int guard = 0; have && guard < NG_FLOW_MAX * 2; guard++) {
-		k = nk;
-		have = bp_next("flows", &k, &nk) == 0;
-		if (bp_get("flows", &k, &v) < 0)
-			continue;
-		account(&k, &v, mono, &pc);
-		if (mono - (long long)v.last_ns > KIDLE_NS && nd < DEL_PER_POLL)
-			dels[nd++] = k;
+	int n = read_flows(), nd = 0;
+	for (int i = 0; i < n; i++) {
+		account(&bk[i], &bv[i], mono, &pc);
+		if (mono - (long long)bv[i].last_ns > KIDLE_NS)
+			bdel[nd++] = bk[i];
 	}
-	for (int i = 0; i < nd; i++)
-		bp_delete("flows", &dels[i]); /* its counters are in the history */
+	/* idle kernel entries go; their counters are in the history */
+	bp_delete_many("flows", bdel, nd, sizeof *bdel);
+	if (span_n)
+		span[(span_head - 1 + SPAN_CAP) % SPAN_CAP].t1 = now;
 	vframe *f = &fr[fr_head];
 	f->ts = now;
 	f->r0 = pc.r0;
@@ -377,35 +451,111 @@ static void poll_flows(long long now)
 	trim(now);
 }
 
-/* forget flows no record in the window refers to any more */
+/* forget flows no record in the window refers to any more: from the quiet
+ * end of the recency list until the first flow still in use */
 static void sweep(long long now)
 {
 	long long oldest = fr_n ? frame_at(0)->ts : now;
-	for (int s = 0; s < VF_MAX; s++)
-		if (vf[s].used && vf[s].last_ms < oldest - 1000 &&
-		    vf[s].last_ms < now - KIDLE_NS / 1000000LL)
-			vf_unlink(s);
+	while (lru_tail >= 0 && vf[lru_tail].last_ms < oldest - 1000 &&
+	       vf[lru_tail].last_ms < now - KIDLE_NS / 1000000LL)
+		vf_unlink(lru_tail);
+}
+
+/* unit tests: the recency list, the free list and the hash chains agree */
+int viz_check(void)
+{
+	if (!live)
+		return 0;
+	int n = 0, prev = -1;
+	for (int s = lru_head; s >= 0; s = vf[s].lnext) {
+		if (!vf[s].used || vf[s].lprev != prev || ++n > VF_MAX)
+			return -1;
+		prev = s;
+	}
+	if (prev != lru_tail || n != n_used)
+		return -2;
+	int nf = 0;
+	for (int s = free_head; s >= 0; s = vf[s].hnext)
+		if (vf[s].used || ++nf > VF_MAX)
+			return -3;
+	if (nf + n_used != VF_MAX)
+		return -4;
+	int nh = 0;
+	for (int b = 0; b < VF_HB; b++)
+		for (int s = hhead[b]; s >= 0; s = vf[s].hnext)
+			if (!vf[s].used || khash(&vf[s].k) != (uint32_t)b || ++nh > VF_MAX)
+				return -5;
+	return nh == n_used ? 0 : -6;
+}
+
+const char *viz_cap_name(int cap)
+{
+	return cap == VIZ_CAP_ALWAYS ? "always" : cap == VIZ_CAP_OFF ? "off" : "auto";
+}
+
+int viz_cap_parse(const char *s)
+{
+	if (!s) return -1;
+	if (!strcmp(s, "auto")) return VIZ_CAP_AUTO;
+	if (!strcmp(s, "always")) return VIZ_CAP_ALWAYS;
+	if (!strcmp(s, "off")) return VIZ_CAP_OFF;
+	return -1;
+}
+
+int viz_recording(void) { return rec; }
+
+static void set_rec(int on, long long now)
+{
+	rec = on;
+	if (on) {
+		rec_since = now;
+		span[span_head].t0 = span[span_head].t1 = now;
+		span_head = (span_head + 1) % SPAN_CAP;
+		if (span_n < SPAN_CAP)
+			span_n++;
+		last_poll = 0; /* first read right away: the baseline */
+	}
+	bp_set_flags(); /* flags.acct = rec */
+	ng_log("viz: recording %s (%s)", on ? "on" : "off", viz_cap_name(g_pol.viz_capture));
+}
+
+static int want_rec(long long now)
+{
+	if (g_pol.viz_capture == VIZ_CAP_ALWAYS)
+		return 1;
+	return g_pol.viz_capture == VIZ_CAP_AUTO && last_view_ms &&
+	       now - last_view_ms < VIZ_LINGER_MS;
 }
 
 void viz_tick(long long now)
 {
-	int keep = retention_ms();
-	if (!keep) {
+	if (!retention_ms() || g_pol.viz_capture == VIZ_CAP_OFF) {
+		if (rec)
+			set_rec(0, now);
 		if (live) {
 			ng_log("viz: network map off, history dropped");
 			viz_free();
 		}
 		return;
 	}
-	if (!live && viz_alloc() < 0)
+	int want = want_rec(now);
+	if (want && !live && viz_alloc() < 0)
 		return;
-	if (now - last_poll >= POLL_MS) {
+	if (want != rec)
+		set_rec(want, now);
+	/* now < last: the wall clock was set back; run now, do not wait for it */
+	if (rec && (now - last_poll >= POLL_MS || now < last_poll)) {
 		last_poll = now;
 		poll_flows(now);
 	}
-	if (now - last_sweep >= SWEEP_MS) {
+	if (live && (now - last_sweep >= SWEEP_MS || now < last_sweep)) {
 		last_sweep = now;
+		trim(now);
 		sweep(now);
+		if (!rec && !fr_n && !vd_n) { /* everything recorded has aged out */
+			viz_free();
+			span_head = span_n = 0;
+		}
 	}
 }
 
@@ -413,7 +563,7 @@ void viz_tick(long long now)
 
 void viz_dns(const viz_dns_t *d)
 {
-	if (!live)
+	if (!rec)
 		return;
 	vdns *e = &vd[vd_head];
 	memset(e, 0, sizeof *e);
@@ -585,12 +735,32 @@ void viz_json(sbuf *o, long long t0, long long t1, uint32_t uid_filter,
               int want_series, int flow_limit, int dns_limit)
 {
 	long long now = now_ms();
-	sb_printf(o, "{\"ok\":true,\"on\":%s,\"retention_s\":%d,\"now\":%lld",
-	          live ? "true" : "false", retention_ms() / 1000, now);
+	/* someone is looking: in auto mode that starts (or keeps) the
+	 * recording; the first read happens on the next tick */
+	last_view_ms = now;
+	if (!rec && retention_ms() && g_pol.viz_capture != VIZ_CAP_OFF &&
+	    (live || viz_alloc() == 0))
+		set_rec(1, now);
+	sb_printf(o, "{\"ok\":true,\"on\":%s,\"retention_s\":%d,\"now\":%lld,"
+	             "\"capture\":\"%s\",\"recording\":%s,\"rec_since\":%lld,"
+	             "\"linger_s\":%d",
+	          live ? "true" : "false", retention_ms() / 1000, now,
+	          viz_cap_name(g_pol.viz_capture), rec ? "true" : "false",
+	          rec ? rec_since : 0, VIZ_LINGER_MS / 1000);
 	if (!live) {
 		sb_puts(o, "}");
 		return;
 	}
+	/* recorded stretches still inside the history */
+	long long oldest_kept = now - retention_ms();
+	sb_puts(o, ",\"spans\":[");
+	for (int i = 0, k = 0; i < span_n; i++) {
+		int j = (span_head - span_n + i + SPAN_CAP) % SPAN_CAP;
+		if (span[j].t1 < oldest_kept)
+			continue;
+		sb_printf(o, "%s[%lld,%lld]", k++ ? "," : "", span[j].t0, span[j].t1);
+	}
+	sb_puts(o, "]");
 	if (t1 <= 0 || t1 > now)
 		t1 = now;
 	if (t0 < 0)

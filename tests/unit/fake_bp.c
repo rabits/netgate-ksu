@@ -15,7 +15,7 @@ typedef struct {
 	size_t ks, vs;
 	size_t max;
 	uint8_t *keys, *vals;
-	size_t n;
+	size_t n, cap;
 	long dels;
 } fmap;
 
@@ -44,6 +44,18 @@ static fmap *find(const char *name)
 		if (!strcmp(maps[i].name, name))
 			return &maps[i];
 	return NULL;
+}
+
+static void grow(fmap *m, size_t need)
+{
+	if (need <= m->cap)
+		return;
+	size_t c = m->cap ? m->cap * 2 : 16;
+	while (c < need)
+		c *= 2;
+	m->keys = realloc(m->keys, c * m->ks);
+	m->vals = realloc(m->vals, c * m->vs);
+	m->cap = c;
 }
 
 static long idx_of(fmap *m, const void *k)
@@ -92,8 +104,7 @@ int bp_update(const char *name, const void *k, const void *v)
 			errno = E2BIG;
 			return -1;
 		}
-		m->keys = realloc(m->keys, (m->n + 1) * m->ks);
-		m->vals = realloc(m->vals, (m->n + 1) * m->vs);
+		grow(m, m->n + 1);
 		i = (long)m->n++;
 		memcpy(m->keys + (size_t)i * m->ks, k, m->ks);
 	}
@@ -133,6 +144,48 @@ long fake_bp_deletes(const char *name)
 {
 	fmap *m = find(name);
 	return m ? m->dels : -1;
+}
+
+int fake_no_batch; /* tests: pretend the kernel has no batch map ops */
+
+/* tests: empty one map / add a key known to be new (no duplicate scan) */
+void fake_bp_clear(const char *name)
+{
+	fmap *m = find(name);
+	if (m)
+		m->n = 0;
+}
+
+int fake_bp_append(const char *name, const void *k, const void *v)
+{
+	fmap *m = find(name);
+	if (!m || m->n >= m->max)
+		return -1;
+	grow(m, m->n + 1);
+	memcpy(m->keys + m->n * m->ks, k, m->ks);
+	memcpy(m->vals + m->n * m->vs, v, m->vs);
+	m->n++;
+	return 0;
+}
+
+int bp_dump(const char *name, void *keys, void *vals, int max, size_t ks, size_t vs)
+{
+	fmap *m = find(name);
+	if (!m || fake_no_batch)
+		return -1;
+	int n = (int)(m->n < (size_t)max ? m->n : (size_t)max);
+	memcpy(keys, m->keys, (size_t)n * ks);
+	memcpy(vals, m->vals, (size_t)n * vs);
+	return n;
+}
+
+int bp_delete_many(const char *name, const void *keys, int n, size_t ks)
+{
+	int done = 0;
+	for (int i = 0; i < n; i++)
+		if (bp_delete(name, (const uint8_t *)keys + (size_t)i * ks) == 0)
+			done++;
+	return done;
 }
 
 int bp_next(const char *name, const void *k, void *nk)

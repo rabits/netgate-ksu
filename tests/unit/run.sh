@@ -40,5 +40,16 @@ for p in files:
 print(f"{len(files)} replies, {bad} invalid")
 sys.exit(1 if bad or not files else 0)
 EOF
+echo "== WebUI files served over HTTP =="
+python3 - "$ROOT" <<'EOF' || rc=1
+# the loopback HTTP fallback serves a fixed list (src/api.c statics[]):
+# every file in webroot/ must be on it, or the page breaks in a browser only
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+served = set(re.findall(r'\{ "/([^"]+)", "[^"]+", "[^"]+" \}', (root / "src/api.c").read_text()))
+missing = sorted(p.name for p in (root / "webroot").iterdir() if p.is_file() and p.name not in served)
+print(f"{len(served)} served, missing: {missing or 'none'}")
+sys.exit(1 if missing else 0)
+EOF
 [ "$rc" = 0 ] && echo "ALL UNIT TESTS PASSED" || echo "UNIT TESTS FAILED"
 exit $rc
