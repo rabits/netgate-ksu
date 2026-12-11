@@ -172,8 +172,14 @@
         <option value="allow">allow</option>
       </select></div>
     <div class="row"><div><b>Upstream DNS</b>
-      <div class="hint">Where the gate forwards allowed lookups. Comma-separated IPs.</div></div></div>
-    <input id="inUpstream" placeholder="223.5.5.5, 8.8.8.8" title="Only reachable when you add an allow rule for them — the gate itself is exempt"/>
+      <div class="hint">Where the gate forwards allowed lookups.</div></div></div>
+    <div class="row"><label class="small"><input type="checkbox" id="inUpNet"
+      title="Follows the Wi-Fi/mobile network you are on: the servers its DHCP (or IPv6 RA) handed out, checked again whenever the network changes."/>
+      Use the network's DNS servers (from DHCP), like the phone does without netgate</label></div>
+    <div class="hint" id="upNow"></div>
+    <input id="inUpstream" placeholder="223.5.5.5, 8.8.8.8" title="Apps cannot reach these directly: their DNS always goes through the gate"/>
+    <div class="hint">Comma-separated IPs. Used when the box above is off, and as the fallback
+      while the network has no DNS servers (airplane mode, still connecting).</div>
     <div class="row"><label class="small"><input type="checkbox" id="inDnsOpen" checked
       title="Apps may always ask the local gate for names (queries are answered per policy or refused). Their actual connections still need rules — opening DNS leaks no data, only reveals which names an app looks up."/>
       Allow DNS to the local gate by default (recommended)</label></div>

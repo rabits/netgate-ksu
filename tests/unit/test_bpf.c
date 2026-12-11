@@ -1,13 +1,16 @@
-/* test_bpf.c — runs the BPF-side policy (bpf/netgate_common.h) on the
- * host: the helper pointers are pointed at an in-memory map emulation, so
- * ng_policy(), rule counters and event throttling are checked exactly as
- * compiled into the hooks. */
+/* test_bpf.c — runs the BPF-side policy and the sock_addr hooks
+ * (bpf/netgate.bpf.c, which includes netgate_common.h) on the host: the
+ * helper pointers are pointed at an in-memory map emulation, so
+ * ng_policy(), rule counters, event throttling and the hooks' DNS
+ * redirect/reverse translation are checked exactly as compiled into the
+ * BPF object. */
 #define NG_HOST_TEST
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
-#include "netgate_common.h"
+#include <sys/socket.h>
+#include "netgate.bpf.c"
 
 static int fails, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { fails++; \
@@ -90,6 +93,26 @@ static long h_update(void *map, const void *key, const void *val, u64 fl)
 	return 0;
 }
 
+static long h_delete(void *map, const void *key)
+{
+	hmap *m = hm_of(map);
+	struct bpf_map_def *d = m->def;
+	for (u32 i = 0; i < m->n; i++)
+		if (!memcmp(m->k + i * d->key_size, key, d->key_size)) {
+			m->n--;
+			memmove(m->k + i * d->key_size, m->k + (i + 1) * d->key_size,
+			        (m->n - i) * d->key_size);
+			memmove(m->v + i * d->value_size, m->v + (i + 1) * d->value_size,
+			        (m->n - i) * d->value_size);
+			return 0;
+		}
+	return -2;
+}
+
+static u64 fake_cookie = 1;
+static u32 fake_uid = 10265;
+static u64 h_cookie(void *ctx) { return fake_cookie; }
+static u64 h_uid(void) { return ((u64)fake_uid << 32) | fake_uid; }
 static u64 h_ktime(void) { return fake_now; }
 static u64 h_pid(void) { return 4242ULL << 32; }
 static long h_comm(void *b, u32 l) { strncpy(b, "tester", l); return 0; }
@@ -109,6 +132,32 @@ static u32 ip4(const char *s)
 	u32 a;
 	inet_pton(AF_INET, s, &a);
 	return a;
+}
+
+/* a bpf_sock_addr as the kernel fills it: raw address words, raw port */
+static struct ng_addr_ctx ctx4(const char *ip, u16 port)
+{
+	struct ng_addr_ctx c = { .user_family = AF_INET, .family = AF_INET,
+	                         .type = SOCK_DGRAM, .protocol = 17 };
+	c.user_ip4 = ip4(ip);
+	c.user_port = htons(port);
+	return c;
+}
+
+static struct ng_addr_ctx ctx6(const char *ip, u16 port)
+{
+	struct ng_addr_ctx c = { .user_family = AF_INET6, .family = AF_INET6,
+	                         .type = SOCK_DGRAM, .protocol = 17 };
+	inet_pton(AF_INET6, ip, c.user_ip6);
+	c.user_port = htons(port);
+	return c;
+}
+
+static int v6eq(const u32 *w, const char *ip)
+{
+	u32 want[4];
+	inet_pton(AF_INET6, ip, want);
+	return !memcmp(w, want, 16);
 }
 
 static void put4(u32 uid, const char *ip, u8 act, u8 proto, u16 port, u32 rule, u64 exp)
@@ -136,6 +185,9 @@ int main(void)
 {
 	map_lookup_ptr = h_lookup;
 	map_update = h_update;
+	map_delete = h_delete;
+	sock_cookie = h_cookie;
+	cur_uid_gid = h_uid;
 	ktime_ns = h_ktime;
 	cur_pid_tgid = h_pid;
 	cur_comm = h_comm;
@@ -287,6 +339,84 @@ int main(void)
 	maybe_emit(10020, 6, v6a, 6, 443, NG_EV_DENY, 0, fake_now + 400000000ULL, 1);
 	maybe_emit(10020, 6, v6b, 6, 443, NG_EV_DENY, 0, fake_now + 400000001ULL, 1);
 	CHECK(*wpos == 4, "v6 hosts in one /32 are distinct flows");
+
+	printf("[dns reverse translation]\n");
+	reset();
+	{
+		u32 z = 0;
+		struct ng_flags ef = { .mode = NG_MODE_ENFORCE };
+		h_update(&flags, &z, &ef, 0);
+	}
+	fake_uid = 10265;
+	fake_cookie = 101;
+	struct ng_addr_ctx c = ctx4("192.168.21.1", 53), rc;
+	CHECK(ng_connect4(&c) == 1 && c.user_ip4 == ip4("127.0.0.1") && c.user_port == htons(53),
+	      "resolver socket moved to the gate");
+	rc = ctx4("127.0.0.1", 53);
+	CHECK(ng_recvmsg4(&rc) == 1 && rc.user_ip4 == ip4("192.168.21.1") && rc.user_port == htons(53),
+	      "gate reply carries the asked server as its source");
+	rc = ctx4("127.0.0.1", 5353);
+	ng_recvmsg4(&rc);
+	CHECK(rc.user_ip4 == ip4("127.0.0.1") && rc.user_port == htons(5353),
+	      "loopback source on another port untouched");
+	rc = ctx4("192.168.21.7", 53);
+	ng_recvmsg4(&rc);
+	CHECK(rc.user_ip4 == ip4("192.168.21.7"), "real remote source untouched");
+	c = ctx4("9.9.9.9", 53);
+	CHECK(ng_sendmsg4(&c) == 1 && c.user_ip4 == ip4("127.0.0.1"), "sendto() moved too");
+	rc = ctx4("127.0.0.1", 53);
+	ng_recvmsg4(&rc);
+	CHECK(rc.user_ip4 == ip4("9.9.9.9"), "unconnected socket: the latest server asked");
+	c = ctx4("127.0.0.1", 53);
+	ng_sendmsg4(&c);
+	rc = ctx4("127.0.0.1", 53);
+	ng_recvmsg4(&rc);
+	CHECK(rc.user_ip4 == ip4("127.0.0.1"), "a query straight to the gate is answered as the gate");
+	fake_cookie = 102;
+	rc = ctx4("127.0.0.1", 53);
+	ng_recvmsg4(&rc);
+	CHECK(rc.user_ip4 == ip4("127.0.0.1"), "socket the hooks never moved: untouched");
+	fake_cookie = 103;
+	{
+		u32 one = 1;
+		h_update(&exempt, &fake_cookie, &one, 0);
+	}
+	c = ctx4("8.8.8.8", 53);
+	CHECK(ng_connect4(&c) == 1 && c.user_ip4 == ip4("8.8.8.8"), "gate upstream socket not moved");
+	CHECK(!h_lookup(&dnsnat, &fake_cookie), "gate upstream socket not recorded");
+
+	fake_cookie = 104;
+	struct ng_addr_ctx c6 = ctx6("2001:db8::53", 53), r6;
+	CHECK(ng_connect6(&c6) == 1 && v6eq(c6.user_ip6, "::1"), "v6 resolver socket moved to the gate");
+	r6 = ctx6("::1", 53);
+	CHECK(ng_recvmsg6(&r6) == 1 && v6eq(r6.user_ip6, "2001:db8::53") && r6.user_port == htons(53),
+	      "v6 reply source restored");
+	fake_cookie = 105;
+	c6 = ctx6("::ffff:192.168.21.1", 53);
+	ng_sendmsg6(&c6);
+	r6 = ctx6("::1", 53);
+	ng_recvmsg6(&r6);
+	CHECK(v6eq(r6.user_ip6, "::ffff:192.168.21.1"), "v4-mapped server restored on a v6 socket");
+	fake_cookie = 106;
+	c = ctx4("192.168.21.1", 53);
+	ng_connect4(&c);
+	r6 = ctx6("::1", 53);
+	ng_recvmsg6(&r6);
+	CHECK(v6eq(r6.user_ip6, "::1"), "a v4 entry never rewrites a v6 source");
+
+	printf("[route probes]\n");
+	fake_uid = 0;
+	fake_cookie = 200;
+	c = ctx4("8.8.8.8", 0);
+	CHECK(ng_connect4(&c) == 1, "resolver IPv4 probe (UDP connect to port 0) allowed for uid 0");
+	c6 = ctx6("2000::", 0);
+	CHECK(ng_connect6(&c6) == 1, "resolver IPv6 probe allowed");
+	c = ctx4("8.8.8.8", 0);
+	c.protocol = 6;
+	c.type = SOCK_STREAM;
+	CHECK(ng_connect4(&c) == 0, "TCP to port 0 still goes through the policy");
+	c = ctx4("8.8.8.8", 443);
+	CHECK(ng_connect4(&c) == 0, "uid 0 to 8.8.8.8:443 still denied without a rule");
 
 	reset();
 	printf("%d checks, %d failed\n", checks, fails);

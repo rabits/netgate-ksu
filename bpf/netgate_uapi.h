@@ -136,6 +136,15 @@ struct ng_port_owner {
 	uint64_t ts_ns;
 };
 
+/* dnsnat value: the DNS server an app addressed before the hook moved the
+ * socket to the gate. Raw bpf_sock_addr words (see netgate.bpf.c). */
+struct ng_dnsnat {
+	uint32_t ip6[4];  /* fam 6 (also v4-mapped) */
+	uint32_t ip4;     /* fam 4                  */
+	uint32_t port;    /* raw user_port          */
+	uint32_t fam;     /* 4 or 6                 */
+};
+
 #define NG_UID_ANY 0xfffffffeU  /* wildcard-uid policy rows */
 
 #define NG_EQ_SLOTS   2048

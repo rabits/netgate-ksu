@@ -270,9 +270,11 @@ void pol_apply_bpf(void)
 	/* gate upstreams: port 53 only. The gate's own sockets are exempt by
 	 * cookie anyway; an any-port row here would let every app talk DoH to
 	 * 8.8.8.8:443 past the gate (FINDINGS #5). */
-	for (int i = 0; i < g_pol.n_upstream; i++) {
+	const char (*ul)[64];
+	int un = ng_upstreams(&ul);
+	for (int i = 0; i < un; i++) {
 		char ipb[64];
-		snprintf(ipb, sizeof ipb, "%s", g_pol.upstream[i]);
+		snprintf(ipb, sizeof ipb, "%s", ul[i]);
 		char *cl = strchr(ipb, ':');
 		if (cl && !strchr(cl + 1, ':'))
 			*cl = 0; /* v4 "ip:port"; bare v6 keeps its colons */

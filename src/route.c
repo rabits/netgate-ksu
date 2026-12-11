@@ -177,8 +177,8 @@ static void status_json(sbuf *o)
 	sb_printf(o, ",\"uptime_ms\":%lld", now_ms() - g_d.start_ms);
 	sb_printf(o, ",\"mode\":\"%s\"", g_pol.mode_enforce ? "enforce" : "monitor");
 	sb_printf(o, ",\"default\":\"%s\"", pol_act_name(g_pol.app_default));
-	sb_printf(o, ",\"attach_mask\":%d,\"progs_attached\":%d", g_d.attach_mask,
-	          bp_count_named("/sys/fs/cgroup"));
+	sb_printf(o, ",\"attach_mask\":%d,\"progs_attached\":%d,\"progs_expected\":%d",
+	          g_d.attach_mask, bp_count_named("/sys/fs/cgroup"), NG_CGROUP_PROGS);
 	sb_printf(o, ",\"anchor_fails\":%d,\"panic\":%s", g_d.anchor_fails,
 	          g_d.panic_airplane ? "true" : "false");
 	sb_puts(o, ",\"bpf_err\":\"");
@@ -532,6 +532,12 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			                                      (double)g_pol.learn_floor_s);
 			g_pol.cache_ttl_floor = (long long)jnum(j, "cache_ttl_floor",
 			                                        (double)g_pol.cache_ttl_floor);
+			int un = jbool(j, "upstream_network", g_pol.upstream_network);
+			if (un != g_pol.upstream_network) {
+				g_pol.upstream_network = un;
+				if (un)
+					netdns_kick();
+			}
 			jval *ups = jobj_get(j, "upstream_dns");
 			if (ups && ups->kind == 'A') {
 				g_pol.n_upstream = 0;
@@ -542,8 +548,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 						         sizeof g_pol.upstream[0], "%s", v->str);
 						g_pol.n_upstream++;
 					}
-				dns_upstream_sync();
 			}
+			dns_upstream_sync(); /* no-op unless the effective list moved */
 			pol_apply_bpf();
 			policy_changed(1);
 			sb_puts(o, "{\"ok\":true}");

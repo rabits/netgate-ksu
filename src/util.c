@@ -295,6 +295,51 @@ int run_sh_out(const char *cmd, char *out, size_t on)
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+/* spawn_sh: the same scrubbed child as run_sh_out, without waiting: the
+ * caller drains *out_fd (O_NONBLOCK) from its loop and reaps the pid. */
+pid_t spawn_sh(const char *cmd, int *out_fd)
+{
+	int pfd[2];
+	if (pipe(pfd) < 0)
+		return -1;
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		sigset_t all;
+		sigemptyset(&all);
+		sigprocmask(SIG_SETMASK, &all, NULL);
+		signal(SIGPIPE, SIG_DFL);
+		signal(SIGCHLD, SIG_DFL);
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		dup2(pfd[1], STDOUT_FILENO);
+		int dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) {
+			dup2(dn, STDIN_FILENO);
+			dup2(dn, STDERR_FILENO);
+			close(dn);
+		}
+		close(pfd[0]);
+		close(pfd[1]);
+		int lim = (int)sysconf(_SC_OPEN_MAX);
+		if (lim > 4096)
+			lim = 4096;
+		for (int fd = 3; fd < lim; fd++)
+			close(fd);
+		execl("/system/bin/sh", "sh", "-c", cmd, (char *)0);
+		_exit(127);
+	}
+	close(pfd[1]);
+	fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+	fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+	*out_fd = pfd[0];
+	return pid;
+}
+
 /* All daemon children take the scrubbed path (clean signal mask, no
  * inherited poisoned binder/socket fds) — see run_sh_out above. */
 int run_sh(const char *cmd)

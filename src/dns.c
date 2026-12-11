@@ -289,14 +289,16 @@ static int up_open(upstream_t *u)
 
 int dns_gate_start(const char *bind4, int port)
 {
+	const char (*ul)[64];
+	int un = ng_upstreams(&ul);
 	g_err[0] = 0;
 	g_nup = 0;
 	for (int i = 0; i < NG_MAX_UPSTREAM; i++)
 		g_up[i].fd = -1;
-	for (int i = 0; i < g_pol.n_upstream; i++) {
+	for (int i = 0; i < un; i++) {
 		upstream_t *u = &g_up[g_nup];
-		if (parse_addr(g_pol.upstream[i], &u->addr, &u->alen) < 0) {
-			ng_log("dns: bad upstream %s", g_pol.upstream[i]);
+		if (parse_addr(ul[i], &u->addr, &u->alen) < 0) {
+			ng_log("dns: bad upstream %s", ul[i]);
 			continue;
 		}
 		if (up_open(u) < 0) {
@@ -341,7 +343,9 @@ static int same_addr(const struct sockaddr_storage *a, const struct sockaddr_sto
 	return x->sin6_port == y->sin6_port && !memcmp(&x->sin6_addr, &y->sin6_addr, 16);
 }
 
-/* The policy's upstream list was replaced (import, reload, settings).
+/* The effective upstream list changed: the policy's list was replaced
+ * (import, reload, settings), or the default network's servers changed
+ * while upstream_network is on (netdns.c).
  * Only the upstream sockets follow, and only when the list differs: the
  * gate keeps listening, lookups in flight are re-sent to the new servers
  * on the next tick, and the answer cache is dropped (another resolver may
@@ -349,11 +353,13 @@ static int same_addr(const struct sockaddr_storage *a, const struct sockaddr_sto
 int dns_upstream_sync(void)
 {
 	upstream_t nu[NG_MAX_UPSTREAM];
+	const char (*ul)[64];
+	int un = ng_upstreams(&ul);
 	int n = 0;
 	memset(nu, 0, sizeof nu);
-	for (int i = 0; i < g_pol.n_upstream && n < NG_MAX_UPSTREAM; i++) {
-		if (parse_addr(g_pol.upstream[i], &nu[n].addr, &nu[n].alen) < 0) {
-			ng_log("dns: bad upstream %s", g_pol.upstream[i]);
+	for (int i = 0; i < un && n < NG_MAX_UPSTREAM; i++) {
+		if (parse_addr(ul[i], &nu[n].addr, &nu[n].alen) < 0) {
+			ng_log("dns: bad upstream %s", ul[i]);
 			continue;
 		}
 		n++;
@@ -1054,5 +1060,7 @@ void dns_stats_json(sbuf *o)
 	          st.upstream_sent, st.upstream_timeouts, st.unknown_uid,
 	          st.learned_rows, pend, cached);
 	sb_putsz(o, g_err);
-	sb_puts(o, "\"}");
+	sb_puts(o, "\"");
+	netdns_json(o);
+	sb_puts(o, "}");
 }

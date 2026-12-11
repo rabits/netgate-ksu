@@ -14,9 +14,11 @@ Action → Start.
 ## Data-flow guarantee
 
 ```
-app connect/sendto/egress
+app connect/sendto/recvfrom/egress
   ├─ cgroup/connect4|6, sendmsg4|6   hook: policy, DNS→127.0.0.1:53 redirect,
   │                                  EPERM feedback, monitor events   [BPF #1]
+  ├─ cgroup/recvmsg4|6               gate replies carry the server the app
+  │                                  asked as source (dnsnat)         [BPF #1]
   └─ cgroup/egress                   per-packet decision by SOCKET uid,
                                      mark 0x4Exxxxxx on allow, DNS
                                      src-port→uid attribution         [BPF #2]
@@ -186,6 +188,20 @@ rule's actual job, and later connects may legitimately attribute to learned
 entries. The monitor's **ⓘ details** modal shows the raw packet sample for
 gate-observed queries (`dnsq` events carry up to 76 bytes: hexdump + parsed
 qname/class), or states plainly that a connect attempt has no payload.
+**Replies look like they came from the server the app asked.** The hooks
+record, per socket, where a redirected query was going (`dnsnat`, keyed by
+socket cookie); the recvmsg hooks put that address back on the gate's
+reply. Android's DnsResolver connects its socket to the network's DNS
+server and discards any reply from another address (`res_ourserver_p`):
+without this every system lookup timed out after 5 s × 2 retries, while the
+gate itself answered. `ngprobe dnsc` checks it the way the resolver does.
+
+The resolver also `connect()`s UDP sockets to 8.8.8.8:0 and [2000::]:0 to
+learn whether IPv4/IPv6 is routable (AI_ADDRCONFIG); nothing is sent. The
+hooks let UDP connects to port 0 through without an event, so no rule for
+8.8.8.8 is needed; anything a socket later sends still meets the egress
+check and the DD chain.
+
 DNS to the gate is allowed for everyone by default (`dns_open_default`,
 Settings tab) — it leaks no data (connections still require rules) and keeps
 name resolution working without per-app DNS rules; the gate's own upstream
@@ -205,10 +221,10 @@ The device comes back boot-in-airplane, protected by default.
 | Path | Purpose |
 |---|---|
 | `bin/netgated` | daemon (static, aarch64) — loader, gate, API, watchdog |
-| `bpf/netgate.bpf.o` | enforcement: connect4/6 + sendmsg4/6 sock_addr hooks |
+| `bpf/netgate.bpf.o` | enforcement: connect4/6 + sendmsg4/6 sock_addr hooks, recvmsg4/6 reverse translation of DNS replies |
 | `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress |
 | `system/bin/netd` | patched netd (same-length `%s`→`%%s` nullify of its iptables jump so the DD anchor survives `iptablesRestore`; built by `tools/patch_netd.py`, verified byte-identical size) |
-| `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams) |
+| `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams, `upstream_network`) |
 | `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
 | `webroot/` | KernelSU WebUI (status, apps, rules, live monitor, prompts, stats) |
 | `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
@@ -224,6 +240,19 @@ The device comes back boot-in-airplane, protected by default.
 
 `build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...` and the unpacked ROM
 (`ROM_NETD=...` env to override the source netd path).
+
+**Where the gate forwards lookups.** Settings → "Use the network's DNS
+servers" (`upstream_network`, on in the shipped policy) sends them to the
+servers of the network the phone is on: what its DHCP (or IPv6 RA) handed
+out, exactly where the phone would ask without netgate. netgated finds the
+default network with a route probe (UDP connect to 8.8.8.8:0, nothing is
+sent; the gate's own sockets route the same way) and reads that network's
+servers from `dumpsys dnsresolver`, in a child so the gate never waits. It
+looks again when the network or its address changes, every 3 s while a new
+network has no servers yet, and every 5 min. The `upstream_dns` list is
+used when the box is off and as the fallback while the network has none
+(airplane mode, still connecting). Status → `dns.source`, `dns.active`,
+`dns.net_iface` show what is in use.
 
 Changing `upstream_dns` (Settings, `rules.import`, `reload`, factory reset)
 reopens only the upstream sockets — the gate keeps listening, lookups in

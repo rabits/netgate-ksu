@@ -1249,6 +1249,72 @@ int main(int argc, char **argv)
 		free(ex);
 	}
 
+	printf("[network DNS (DHCP) upstream]\n");
+	{
+		static const char dump[] =
+			"NetId: 99\n"
+			"  No DNS servers defined\n"
+			"  Interface names: [dummy0]\n"
+			"NetId: 101\n"
+			"  DnsEvent subsampling map: 7:110 2:110 0:400 default:8\n"
+			"  DNS servers: # IP (total, successes, errors, timeouts, internal errors, RTT avg, last sample)\n"
+			"    192.168.21.1 (64, 0, 0, 64, 0, -1ms, 8s)\n"
+			"    fe80::1%wlan0 (0, 0, 0, 0, 0, -1ms, 0s)\n"
+			"    2001:db8::53 (3, 3, 0, 0, 0, 12ms, 1s)\n"
+			"  Interface names: [wlan0]\n"
+			"  search domains: psa\n"
+			"NetId: 102\n"
+			"  DNS servers: # IP (total, successes, errors, timeouts, internal errors, RTT avg, last sample)\n"
+			"    10.0.0.53 (1, 1, 0, 0, 0, 30ms, 2s)\n"
+			"  Interface names: [rmnet_data0, rmnet_data1]\n";
+		char out[NG_MAX_UPSTREAM][64];
+		int n = netdns_parse(dump, "wlan0", out, NG_MAX_UPSTREAM);
+		CHECK(n == 2 && !strcmp(out[0], "192.168.21.1") && !strcmp(out[1], "2001:db8::53"),
+		      "wlan0: v4 + global v6, scoped link-local skipped (%d)", n);
+		n = netdns_parse(dump, "rmnet_data1", out, NG_MAX_UPSTREAM);
+		CHECK(n == 1 && !strcmp(out[0], "10.0.0.53"), "second interface of a block");
+		CHECK(netdns_parse(dump, "dummy0", out, NG_MAX_UPSTREAM) == 0, "network without servers");
+		CHECK(netdns_parse(dump, "eth0", out, NG_MAX_UPSTREAM) == -1, "interface not in the resolver");
+		CHECK(netdns_parse(dump, "wlan", out, NG_MAX_UPSTREAM) == -1, "no prefix match");
+
+		char body[200];
+		js = api("config.set", "{\"upstream_dns\":[\"127.0.0.1:9\"],\"upstream_network\":true}", NULL);
+		CHECK(strstr(js, "\"ok\":true"), "config.set upstream_network: %s", js);
+		free(js);
+		js = api("status", NULL, NULL);
+		CHECK(strstr(js, "\"upstream_network\":true,\"source\":\"upstream_dns\"") &&
+		      strstr(js, "\"active\":[\"127.0.0.1:9\"]"),
+		      "network has no servers yet: the list is the fallback");
+		free(js);
+		char srv[1][64];
+		snprintf(srv[0], sizeof srv[0], "127.0.0.1:%u", srv_port);
+		netdns_set_for_test("wlan0", srv, 1);
+		js = api("status", NULL, NULL);
+		CHECK(strstr(js, "\"source\":\"network\",\"net_iface\":\"wlan0\"") &&
+		      strstr(js, "\"upstreams\":1"), "the network's servers in use");
+		free(js);
+		int before = srv_queries;
+		r = query(10102, "api.example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 0 && srv_queries == before + 1,
+		      "answered by the network's server (%d)", srv_queries - before);
+		char *ex = api("rules", NULL, NULL);
+		CHECK(strstr(ex, "\"upstream_network\": true") && strstr(ex, "\"upstream_dns\": [\"127.0.0.1:9\"]"),
+		      "saved with the policy, the list kept as the fallback");
+		free(ex);
+		js = api("config.set", "{\"upstream_network\":false}", NULL);
+		free(js);
+		js = api("status", NULL, NULL);
+		CHECK(strstr(js, "\"upstream_network\":false,\"source\":\"upstream_dns\"") &&
+		      strstr(js, "\"active\":[\"127.0.0.1:9\"]"), "box off: back to the list");
+		free(js);
+		netdns_set_for_test("", NULL, 0);
+		snprintf(body, sizeof body, "{\"upstream_dns\":[\"127.0.0.1:%u\"]}", srv_port);
+		js = api("config.set", body, NULL);
+		free(js);
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 0, "original upstream restored");
+	}
+
 	printf("[DD chain]\n");
 	pol_apply_bpf();
 	char *b = fw_build(0, 1, 1);

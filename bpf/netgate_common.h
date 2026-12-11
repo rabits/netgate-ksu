@@ -30,6 +30,7 @@ typedef unsigned long long u64;
 #endif
 NG_HELPER(void *, map_lookup_ptr, (void *, const void *), 1);
 NG_HELPER(long, map_update, (void *, const void *, const void *, u64), 2);
+NG_HELPER(long, map_delete, (void *, const void *), 3);
 NG_HELPER(u64, ktime_ns, (void), 5);
 NG_HELPER(u64, cur_pid_tgid, (void), 14);
 NG_HELPER(u64, cur_uid_gid, (void), 15);
@@ -85,6 +86,15 @@ SEC("maps") struct bpf_map_def uid_action = {
 SEC("maps") struct bpf_map_def exempt = {
 	.type = BPF_MAP_TYPE_HASH, .key_size = sizeof(u64),
 	.value_size = sizeof(u32), .max_entries = 64,
+};
+/* redirected DNS sockets: socket cookie -> the server the app asked. The
+ * recvmsg hooks give the gate's replies that source back: Android's
+ * DnsResolver drops a reply whose source is not the server it queried
+ * (res_send: res_ourserver_p), which made every lookup time out. LRU: one
+ * entry per resolver socket, never freed explicitly. */
+SEC("maps") struct bpf_map_def dnsnat = {
+	.type = BPF_MAP_TYPE_LRU_HASH, .key_size = sizeof(u64),
+	.value_size = sizeof(struct ng_dnsnat), .max_entries = 16384,
 };
 SEC("maps") struct bpf_map_def hcount = {
 	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(u32),

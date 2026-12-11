@@ -25,6 +25,10 @@
  *   ngprobe [-u uid] [-t ms] udp  <ip> <port> <payload>
  *   ngprobe [-u uid] [-t ms] dns  <name> [server]      A query, any server:53
  *                                                      goes to the gate anyway
+ *   ngprobe [-u uid] [-t ms] dnsc <name> [server]      the same the way Android's
+ *        DnsResolver does it: connect(), send(), recvfrom(). The resolver drops
+ *        a reply whose source is not the server it asked (res_ourserver_p), so
+ *        a reply from the gate's own address is reported as BADSRC
  * Escapes \r \n \xNN are decoded in request/payload. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -268,7 +272,7 @@ static int cmd_udp(int argc, char **argv)
 	return 0;
 }
 
-static int cmd_dns(int argc, char **argv)
+static int cmd_dns(int argc, char **argv, int connected)
 {
 	if (argc < 1)
 		return 2;
@@ -299,15 +303,31 @@ static int cmd_dns(int argc, char **argv)
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(53) };
 	inet_pton(AF_INET, argc > 1 ? argv[1] : "8.8.8.8", &a.sin_addr);
 	int fd = mksock(SOCK_DGRAM, 0); /* the hook reroutes it to the gate on lo */
-	if (sendto(fd, q, n, 0, (void *)&a, sizeof a) < 0)
+	if (connected) {
+		if (connect(fd, (void *)&a, sizeof a) < 0)
+			return fail("dns-connect");
+		if (send(fd, q, n, 0) < 0)
+			return fail("dns-send");
+	} else if (sendto(fd, q, n, 0, (void *)&a, sizeof a) < 0)
 		return fail("dns-send");
 	if (wait_fd(fd, POLLIN, g_timeout) <= 0) {
 		errno = ETIMEDOUT;
 		return fail("dns-reply");
 	}
-	ssize_t got = recv(fd, r, sizeof r, 0);
+	struct sockaddr_in from = { 0 };
+	socklen_t fl = sizeof from;
+	ssize_t got = recvfrom(fd, r, sizeof r, 0, (void *)&from, &fl);
 	if (got < 12 || r[0] != q[0] || r[1] != q[1]) {
 		printf("ERR bad reply\n");
+		return 1;
+	}
+	char fs[INET_ADDRSTRLEN] = "?";
+	inet_ntop(AF_INET, &from.sin_addr, fs, sizeof fs);
+	if (connected && (from.sin_addr.s_addr != a.sin_addr.s_addr || from.sin_port != a.sin_port)) {
+		char as[INET_ADDRSTRLEN] = "?";
+		inet_ntop(AF_INET, &a.sin_addr, as, sizeof as);
+		printf("BADSRC reply from %s:%u, asked %s:53 (DnsResolver drops it)\n",
+		       fs, ntohs(from.sin_port), as);
 		return 1;
 	}
 	int rcode = r[3] & 0x0f, an = (r[6] << 8) | r[7];
@@ -332,7 +352,7 @@ static int cmd_dns(int argc, char **argv)
 			printf(" %u.%u.%u.%u", r[off], r[off + 1], r[off + 2], r[off + 3]);
 		off += rdl;
 	}
-	putchar('\n');
+	printf(" from=%s:%u\n", fs, ntohs(from.sin_port));
 	return rcode ? 1 : 0;
 }
 
@@ -350,7 +370,7 @@ int main(int argc, char **argv)
 			return 2;
 	}
 	if (optind >= argc) {
-		fprintf(stderr, "usage: ngprobe [-u uid] [-t ms] [-i iface] tcp|hold|udp|dns ...\n");
+		fprintf(stderr, "usage: ngprobe [-u uid] [-t ms] [-i iface] tcp|hold|udp|dns|dnsc ...\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -360,7 +380,8 @@ int main(int argc, char **argv)
 	int rc = !strcmp(c, "tcp") ? cmd_tcp(argc, argv)
 	       : !strcmp(c, "hold") ? cmd_hold(argc, argv)
 	       : !strcmp(c, "udp") ? cmd_udp(argc, argv)
-	       : !strcmp(c, "dns") ? cmd_dns(argc, argv) : 2;
+	       : !strcmp(c, "dns") ? cmd_dns(argc, argv, 0)
+	       : !strcmp(c, "dnsc") ? cmd_dns(argc, argv, 1) : 2;
 	if (rc == 2)
 		fprintf(stderr, "bad arguments\n");
 	return rc;

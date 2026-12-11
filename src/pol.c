@@ -523,6 +523,7 @@ static int pol_load_buf(const char *buf, size_t len)
 	g_pol.learn_floor_s = (long long)jnum(root, "learn_floor_s",
 	                                      NG_LEARN_FLOOR_DEFAULT_S);
 
+	g_pol.upstream_network = jbool(root, "upstream_network", 0);
 	jval *ups = jobj_get(root, "upstream_dns");
 	if (ups && ups->kind == 'A') {
 		for (jval *v = ups->child; v && g_pol.n_upstream < NG_MAX_UPSTREAM; v = v->next)
@@ -764,7 +765,8 @@ void pol_json_dump(sbuf *o)
 		sb_putsz(o, g_pol.upstream[i]);
 		sb_puts(o, "\"");
 	}
-	sb_puts(o, "],\n  \"apps\": [\n");
+	sb_printf(o, "],\n  \"upstream_network\": %s,\n  \"apps\": [\n",
+	          g_pol.upstream_network ? "true" : "false");
 	int first = 1;
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];

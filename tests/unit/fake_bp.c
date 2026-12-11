@@ -76,7 +76,7 @@ void fake_bp_reset(void)
 
 int fake_xt_ready = 1;
 int bp_xt_ready(void) { return fake_xt_ready; }
-int bp_count_named(const char *cgroup_path) { (void)cgroup_path; return 5; }
+int bp_count_named(const char *cgroup_path) { (void)cgroup_path; return NG_CGROUP_PROGS; }
 
 int bp_update(const char *name, const void *k, const void *v)
 {

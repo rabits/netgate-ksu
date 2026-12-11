@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <linux/types.h>
 #include <netinet/in.h>
 #include <sys/un.h>
@@ -29,6 +30,10 @@
 #ifndef NG_PACKAGES_LIST
 #define NG_PACKAGES_LIST "/data/system/packages.list"
 #endif
+
+/* cgroup hooks netgate attaches: connect4/6, sendmsg4/6, egress,
+ * recvmsg4/6 (bp.c SECMAP order = attach_mask bit) */
+#define NG_CGROUP_PROGS 7
 
 #define NG_UID_NONE     0xffffffffu   /* unknown / not resolvable */
 /* uid filter for the "system" bucket: every uid below NG_FIRST_APP_UID */
@@ -69,6 +74,7 @@ int str2ip6(const char *s, uint8_t a[16]);
 int run_sh(const char *cmd);
 int run_sh_out(const char *cmd, char *out, size_t on); /* popen->log, returns exit */
 int run_sh_stream(const char *cmd, void (*on_line)(char *, void *), void *ctx);
+pid_t spawn_sh(const char *cmd, int *out_fd); /* scrubbed child, nonblocking stdout pipe */
 
 /* ---------- json.c ---------- */
 typedef struct jval {
@@ -141,6 +147,9 @@ typedef struct {
 	int on_timeout_allow;             /* 0 deny */
 	char upstream[NG_MAX_UPSTREAM][64]; /* ip[:port] / [v6]:port */
 	int n_upstream;
+	int upstream_network;             /* forward to the default network's own
+	                                     DNS servers (DHCP); upstream[] is the
+	                                     fallback (netdns.c) */
 	long long cache_ttl_floor;        /* negative-cache seconds */
 	long long learn_floor_s;          /* learned IP lifetime floor */
 
@@ -225,7 +234,7 @@ int  bp_xt_ready(void);                        /* xt matchers loaded */
 /* ---------- dns.c ---------- */
 int  dns_gate_start(const char *bind4, int port);      /* loopback udp+tcp */
 void dns_gate_stop(void);
-int  dns_upstream_sync(void);   /* follow g_pol.upstream; 1 if it changed */
+int  dns_upstream_sync(void);   /* follow ng_upstreams(); 1 if it changed */
 int  dns_gate_fd4(void);
 int  dns_gate_fd6(void);
 int  dns_gate_tcp_fd(void);
@@ -236,6 +245,14 @@ void dns_upstream_readable(int i);
 void dns_gate_handle_udp(int fd, int fam);
 void dns_gate_handle_tcp(int fd);
 void dns_tick(void);                                   /* timeouts, retries */
+
+/* ---------- netdns.c ---------- */
+int  ng_upstreams(const char (**list)[64]); /* effective gate upstreams */
+void netdns_tick(long long now);             /* route probe + async dumpsys */
+void netdns_kick(void);                      /* setting turned on: look now */
+void netdns_json(sbuf *o);                   /* fields inside "dns":{...} */
+int  netdns_parse(const char *dump, const char *iface, char out[][64], int max);
+void netdns_set_for_test(const char *iface, char srv[][64], int n);
 void dns_prompt_decided(uint32_t prompt_id, int allow, uint32_t rule_id);
 const char *dns_last_error(void);
 const char *dns_verdict_name(int v);

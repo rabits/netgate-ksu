@@ -185,6 +185,7 @@ static int cmd_serve(void)
 		dns_tick();
 
 		long long now = now_ms();
+		netdns_tick(now);
 		persist_tick(now);
 		if (!g_d.no_radio && now - last_poll >= 2000) {
 			last_poll = now;

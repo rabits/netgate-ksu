@@ -118,8 +118,9 @@ static int map_create(const char *name, uint32_t type, uint32_t ks, uint32_t vs,
 }
 
 /* cgroup programs first: their SECMAP index is the bit in attach_mask
- * (status/UI expect 31 = all five attached). Socket filters are not
- * attached anywhere; they are pinned and referenced by the DD chain. */
+ * (status reports NG_CGROUP_PROGS as progs_expected; all attached =
+ * (1 << NG_CGROUP_PROGS) - 1). Socket filters are not attached anywhere;
+ * they are pinned and referenced by the DD chain. */
 struct secdef { const char *sec; enum bpf_attach_type attach; uint32_t ptype;
                 int cgroup; };
 static const struct secdef SECMAP[] = {
@@ -128,10 +129,12 @@ static const struct secdef SECMAP[] = {
 	{ "cgroup/sendmsg4", BPF_CGROUP_UDP4_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
 	{ "cgroup/sendmsg6", BPF_CGROUP_UDP6_SENDMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
 	{ "cgroup/egress",   BPF_CGROUP_INET_EGRESS,   BPF_PROG_TYPE_CGROUP_SKB, 1 },
+	{ "cgroup/recvmsg4", BPF_CGROUP_UDP4_RECVMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
+	{ "cgroup/recvmsg6", BPF_CGROUP_UDP6_RECVMSG,  BPF_PROG_TYPE_CGROUP_SOCK_ADDR, 1 },
 	{ "socket/ng_xt4",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
 	{ "socket/ng_xt6",   0,                        BPF_PROG_TYPE_SOCKET_FILTER, 0 },
 };
-#define N_CGROUP_PROGS 5
+#define N_CGROUP_PROGS NG_CGROUP_PROGS
 
 static int prog_load_one(binx *insns, size_t cnt, const char *license,
                          uint32_t prog_type, uint32_t expected_attach)

@@ -115,8 +115,9 @@ async function loadStatus() {
     badge('acc', `${st.rules_active ?? '?'} active / ${st.rules_total ?? '?'} rules`) +
     badge(fw.anchor_v4 && fw.anchor_v6 ? 'ok' : 'err', 'chains' + (fw.xt_bpf ? '' : ' (fallback)'),
           fw.xt_bpf ? 'netfilter asks the eBPF policy (xt_bpf)' : 'xt_bpf unavailable: domain rules only work for apps in Allow-all mode at the netfilter layer') +
-    badge(st.attach_mask === 31 && (st.progs_attached ?? 5) === 5 ? 'ok' : 'err', 'eBPF',
-          `${st.progs_attached ?? '?'} hook programs attached (expected 5)${st.bpf_err ? ': ' + st.bpf_err : ''}`) +
+    badge(st.attach_mask === (1 << (st.progs_expected ?? 5)) - 1 &&
+          st.progs_attached === (st.progs_expected ?? 5) ? 'ok' : 'err', 'eBPF',
+          `${st.progs_attached ?? '?'} hook programs attached (expected ${st.progs_expected ?? 5})${st.bpf_err ? ': ' + st.bpf_err : ''}`) +
     badge(dns.up ? 'ok' : 'err', 'DNS gate') +
     (r.sim ? badge(r.sim && !r.sim.startsWith('ABSENT') ? 'acc' : 'muted', esc(r.sim)) : '');
   $('statusCard').innerHTML =
@@ -629,20 +630,34 @@ async function loadSettings() {
   if (r.ok === false) return;
   $('selDefault').value = r.default;
   $('inUpstream').value = (r.upstream_dns || []).join(', ');
+  $('inUpNet').checked = !!r.upstream_network;
+  showUpstreamNow();
   $('inDnsOpen').checked = r.dns_open_default !== false;
   $('inTimeout').value = r.prompt_timeout_ms;
   $('inTimeoutAllow').checked = !!r.on_timeout_allow;
   $('inLearnFloor').value = r.learn_floor_s ?? 3600;
 }
+async function showUpstreamNow() {
+  const s = await ctl('status');
+  const d = (s && s.dns) || {};
+  const act = (d.active || []).join(', ') || 'none';
+  let why = d.source === 'network' ? `from ${d.net_iface || 'the network'}` : 'the list below';
+  if (d.upstream_network && d.source !== 'network')
+    why += d.net_error ? ` — network DNS not available: ${d.net_error}` : ' — looking up the network\'s servers';
+  $('upNow').textContent = `In use now: ${act} (${why})`;
+}
+$('inUpNet').onchange = () => { $('upNow').textContent = 'Save + apply to switch'; };
 $('btnSaveCfg').onclick = async () => {
   const body = { default: $('selDefault').value,
                  prompt_timeout_ms: +$('inTimeout').value || 60000,
                  on_timeout_allow: $('inTimeoutAllow').checked,
                  learn_floor_s: +$('inLearnFloor').value || 0,
                  upstream_dns: $('inUpstream').value.split(',').map(s => s.trim()).filter(Boolean),
+                 upstream_network: $('inUpNet').checked,
                  dns_open_default: $('inDnsOpen').checked };
   const r = await ctl('config.set', body);
   toast(r.ok ? 'config saved + applied' : 'failed: ' + r.error);
+  if (r.ok) setTimeout(showUpstreamNow, 2500); /* the network lookup takes a moment */
 };
 const FLAG_HINTS = {
   AUTO_START: 'run the whole pipeline when GhostLock/BakaSU finish late-load',

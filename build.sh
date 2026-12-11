@@ -22,7 +22,7 @@ echo "== bpf object =="
 	-c bpf/netgate_obs.bpf.c -o "$OUT/bpf/netgate_obs.bpf.o" $BPF_INC
 
 echo "== netgated (static aarch64) =="
-SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c"
+SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c src/netdns.c"
 "$CC" --target=aarch64-linux-android$ANDROID_API --sysroot="$SYS" \
 	-O2 -Wall -Wextra -Wno-unused-parameter -static \
 	-Isrc -Ibpf $SRC -o "$OUT/bin/netgated"

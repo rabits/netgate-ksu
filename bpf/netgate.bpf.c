@@ -5,8 +5,11 @@
  * Hooks (attached to cgroup v2 root -> all tasks):
  *   connect4/6 : policy decision per connect() -> EPERM or allow
  *   sendmsg4/6 : same for unconnected UDP sendto(), per datagram
+ *   recvmsg4/6 : UDP replies from the gate get the source the app asked
  * DNS (53/853) is rewritten to the userspace gate on loopback before any
- * policy applies; the gate decides per name and opens the answers.
+ * policy applies; the gate decides per name and opens the answers. The
+ * server the app addressed is kept per socket (dnsnat) so the reply looks
+ * like it came from there: the system resolver discards anything else.
  *
  * Byte-order conventions (bpf_sock_addr on little-endian aarch64):
  *   user_ip4 / daddr keys hold the raw s_addr u32 as stored in memory
@@ -63,6 +66,16 @@ static __always_inline int decide(u32 uid, u32 dport, u32 fam, u32 proto,
 }
 
 static __always_inline int v4_is_loopback(u32 raw) { return (raw & 0xffu) == 127u; }
+
+/* UDP connect() to port 0 sends nothing: DnsResolver uses it (8.8.8.8 and
+ * 2000::) to learn whether IPv4/IPv6 is routable for AI_ADDRCONFIG; a
+ * refusal there makes getaddrinfo skip the family entirely. sendto() to
+ * port 0 fails in the kernel before the hook, and whatever a connected
+ * socket later sends still meets the egress check and the DD chain. */
+static __always_inline int route_probe(u32 proto, u32 dp)
+{
+	return proto == 17u && dp == 0;
+}
 static __always_inline int v6_is_loopback(const u32 *w)
 {
 	return (w[0] | w[1] | w[2]) == 0 && w[3] == my_htonl(1u);
@@ -87,7 +100,14 @@ static __always_inline int hook4(struct ng_addr_ctx *ctx, u32 proto)
 
 	if (!ip)
 		return 1; /* wildcard / connected sendmsg */
-	if (v4_is_loopback(ip))
+	if (v4_is_loopback(ip)) {
+		if (dp == 53) { /* straight to the gate: nothing to translate back */
+			u64 ck = sock_cookie(ctx);
+			map_delete(&dnsnat, &ck);
+		}
+		return 1;
+	}
+	if (route_probe(proto, dp))
 		return 1;
 	if (sys_plumbing(uid, dp))
 		return 1;
@@ -95,6 +115,8 @@ static __always_inline int hook4(struct ng_addr_ctx *ctx, u32 proto)
 		u64 ck = sock_cookie(ctx);
 		if (map_lookup(&exempt, &ck)) /* gate upstream */
 			return 1;
+		struct ng_dnsnat o = { .fam = 4, .ip4 = ip, .port = ctx->user_port };
+		map_update(&dnsnat, &ck, &o, BPF_ANY);
 		ctx->user_ip4 = NG_GATE4;
 		ctx->user_port = my_htons(NG_GATE_PORT);
 		return 1;
@@ -116,7 +138,14 @@ static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
 	}
 	if (zero)
 		return 1;
-	if (v6_is_loopback(ip6))
+	if (v6_is_loopback(ip6)) {
+		if (dp == 53) {
+			u64 ck = sock_cookie(ctx);
+			map_delete(&dnsnat, &ck);
+		}
+		return 1;
+	}
+	if (route_probe(proto, dp))
 		return 1;
 	if (sys_plumbing(uid, dp))
 		return 1;
@@ -124,6 +153,10 @@ static __always_inline int hook6(struct ng_addr_ctx *ctx, u32 proto)
 		u64 ck = sock_cookie(ctx);
 		if (map_lookup(&exempt, &ck))
 			return 1;
+		struct ng_dnsnat o = { .fam = 6, .port = ctx->user_port };
+		for (i = 0; i < 4; i++)
+			o.ip6[i] = ip6[i];
+		map_update(&dnsnat, &ck, &o, BPF_ANY);
 		ctx->user_ip6[0] = 0;
 		ctx->user_ip6[1] = 0;
 		ctx->user_ip6[2] = 0;
@@ -156,6 +189,43 @@ SEC("cgroup/sendmsg6")
 int ng_sendmsg6(struct ng_addr_ctx *ctx)
 {
 	return hook6(ctx, 17);
+}
+
+/* recvmsg: user_ip4/6 + user_port hold the datagram's source as the app
+ * will see it. Only a reply from the gate (loopback:53) on a socket the
+ * hooks redirected is rewritten. Must return 1. */
+SEC("cgroup/recvmsg4")
+int ng_recvmsg4(struct ng_addr_ctx *ctx)
+{
+	if (ctx->user_ip4 != NG_GATE4 || port_of(ctx->user_port) != NG_GATE_PORT)
+		return 1;
+	u64 ck = sock_cookie(ctx);
+	struct ng_dnsnat *o = map_lookup(&dnsnat, &ck);
+	if (o && o->fam == 4) {
+		ctx->user_ip4 = o->ip4;
+		ctx->user_port = o->port;
+	}
+	return 1;
+}
+
+SEC("cgroup/recvmsg6")
+int ng_recvmsg6(struct ng_addr_ctx *ctx)
+{
+	u32 w[4];
+	int i;
+
+	for (i = 0; i < 4; i++)
+		w[i] = ctx->user_ip6[i];
+	if (!v6_is_loopback(w) || port_of(ctx->user_port) != NG_GATE_PORT)
+		return 1;
+	u64 ck = sock_cookie(ctx);
+	struct ng_dnsnat *o = map_lookup(&dnsnat, &ck);
+	if (o && o->fam == 6) {
+		for (i = 0; i < 4; i++)
+			ctx->user_ip6[i] = o->ip6[i];
+		ctx->user_port = o->port;
+	}
+	return 1;
 }
 
 char LICENSE[] SEC("license") = "GPL";

@@ -298,8 +298,10 @@ def tests(r, ph, esp):
     st = ph.ctl("status")
     fw, dns = st.get("fw", {}), st.get("dns", {})
     log("[status]")
-    r.check(st.get("attach_mask") == 31, "all 5 cgroup hooks attached", st.get("attach_mask"))
-    r.check(st.get("progs_attached") == 5, "exactly one program set attached", st.get("progs_attached"))
+    want = st.get("progs_expected", 0)
+    r.check(want == 7, "daemon expects 7 cgroup hooks", want)
+    r.check(st.get("attach_mask") == (1 << want) - 1, f"all {want} cgroup hooks attached", st.get("attach_mask"))
+    r.check(st.get("progs_attached") == want, "exactly one program set attached", st.get("progs_attached"))
     r.check(fw.get("anchor_v4") and fw.get("anchor_v6"), "DD anchored in OUTPUT (v4+v6)", fw)
     r.check(fw.get("xt_bpf"), "DD consults the eBPF policy (xt_bpf)", fw)
     r.check(dns.get("up"), "DNS gate up", dns)
@@ -311,6 +313,10 @@ def tests(r, ph, esp):
     r.expect(ph.probe("tcp", ESP_IP, 8080, HTTP, uid=UA), "EPERM", "unruled app: connect refused")
     r.expect(ph.probe("udp", ESP_IP, 9999, "x", uid=UA), "EPERM", "unruled app: UDP send refused")
     r.expect(ph.probe("dns", "open.ngtest", uid=UA), f"DNS rcode=0 an=1 {ESP_IP}", "lookup answered (DNS open)")
+    # what the system resolver does: connect() + recvfrom(), and it drops a
+    # reply whose source is not the server it asked (recvmsg hooks)
+    r.expect(ph.probe("dnsc", "open.ngtest", "192.0.2.53", uid=UA),
+             f"DNS rcode=0 an=1 {ESP_IP} from=192.0.2.53:53", "resolver-style lookup: reply from the asked server")
     r.expect(ph.probe("tcp", ESP_IP, 8080, HTTP, uid=UA), "EPERM", "an answered lookup opens nothing")
 
     log("[allow a domain]")
@@ -491,7 +497,7 @@ def crash_restart(r, ph):
     stop_daemon("KILL")
     r.expect(ph.probe("tcp", ESP_IP, 8080, HTTP, uid=UD), "EPERM", "daemon dead: still enforced (fail-closed)")
     st = serve(ph)
-    r.check(st.get("progs_attached") == 5, "stale set detached on restart", st.get("progs_attached"))
+    r.check(st.get("progs_attached") == st.get("progs_expected"), "stale set detached on restart", st.get("progs_attached"))
     r.expect(ph.probe("dns", "allowed.ngtest", uid=UA), "DNS rcode=0", "lookup after restart")
     r.expect(ph.probe("tcp", ESP_IP, 8080, HTTP, uid=UA), "OK", "rule from the saved policy works")
 
