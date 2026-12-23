@@ -9,9 +9,11 @@ SYS=$NDK/sysroot
 ANDROID_API=${ANDROID_API:-33}
 OUT=out
 BPF_INC="-I bpf -I $SYS/usr/include/aarch64-linux-android"
-# netd of the ROM the phone runs (device MagicOS 10.0.0.165 ships the same
-# netd binary as the 10.0.0.168 dump; customize.sh checks the hash on-device)
-ROM_NETD=${ROM_NETD:-../../UNPACKED_ROM_V5_10.0.0.168/system/system/system/bin/netd}
+ROM_NETD=${ROM_NETD:-}
+if [ "x${ROM_NETD}" = x ]; then
+    echo "DEP: Please specify path to your netd binary as ROM_NETD env variable (/system/system/bin/netd on the device or in ROM)"
+    exit 1
+fi
 
 mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot"
 
@@ -34,7 +36,7 @@ python3 tools/patch_netd.py "$ROM_NETD" "$OUT/system/bin/netd"
 sha256sum "$ROM_NETD" | cut -d' ' -f1 > "$OUT/config/netd.stock.sha256"
 
 echo "== stage module =="
-cp module.prop customize.sh service.sh autostart.sh action.sh uninstall.sh system.prop "$OUT/"
+cp module.prop customize.sh service.sh autostart.sh action.sh uninstall.sh system.prop sepolicy.rule "$OUT/"
 cp scripts/*.sh "$OUT/scripts/"
 cp config/*.json config/*.sh config/*.conf "$OUT/config/" 2>/dev/null || true
 cp webroot/* "$OUT/webroot/"

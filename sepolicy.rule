@@ -1,0 +1,6 @@
+# The DD chain matches packets with our pinned BPF programs (-m bpf). Every
+# iptables-restore by netd replaces the whole filter table, and the kernel
+# re-checks all its rules with netd's credentials. Without this netd gets EPERM,
+# exits at start ("Failed to initialize BandwidthController") and takes zygote
+# down with it: a framework restart (ksud soft-reboot) never finishes.
+allow netd ksu bpf prog_run

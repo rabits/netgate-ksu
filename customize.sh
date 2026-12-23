@@ -3,7 +3,7 @@
 
 ui_print "- NetGate Firewall v2.0.0"
 
-for f in service.sh autostart.sh action.sh uninstall.sh \
+for f in service.sh autostart.sh action.sh uninstall.sh sepolicy.rule \
   scripts/common.sh scripts/mount_netgate.sh scripts/unmount_netgate.sh \
   scripts/apply_netgate.sh scripts/restore_network.sh scripts/status.sh \
   bin/netgated bpf/netgate.bpf.o bpf/netgate_obs.bpf.o config/policy.json config/module.conf \

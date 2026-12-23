@@ -161,6 +161,8 @@ bind_one() { # <real file> <staging name> [pin function]
 
   # idempotent: already a mountpoint? record and done (marker may be lost)
   if is_bound "$src"; then
+    # the real file is hidden, its directory carries the same label
+    label_as "$USERS" "$src" || return 1
     note_target "$src"
     ng_log "already bound: $src"
     return 0
@@ -190,9 +192,13 @@ bind_one() { # <real file> <staging name> [pin function]
     mode=$(stat -c '%a' "$src" 2>/dev/null || echo 600)
     chown "$owner" "$staging/$base" 2>/dev/null || true
     chmod "$mode" "$staging/$base" 2>/dev/null || true
-    # the label the framework expects on its own file (tmpfs:s0 otherwise)
-    ctx=$(stat -c %C "$src" 2>/dev/null || true)
-    [ -z "$ctx" ] || chcon "$ctx" "$staging/$base" 2>/dev/null || true
+    # the label the framework expects on its own file (tmpfs:s0 otherwise):
+    # without it a restarted system_server cannot read the copy, so no bind
+    if ! label_as "$src" "$staging/$base"; then
+      exec 3<&-
+      umount "$staging" 2>/dev/null || true
+      return 1
+    fi
     # the shadow reads pinned too (the provider's daily .fallback copy
     # is taken from what the path shows)
     if [ "$pin" = pin_global ]; then
@@ -278,10 +284,14 @@ cover_property() {
   mount -t tmpfs -o mode=0700 tmpfs "$st" || { ng_err "tmpfs mount failed for $st"; umount "$ALIAS"; return 1; }
   chown "$(stat -c %u:%g "$ALIAS")" "$st"
   chmod "$(stat -c %a "$ALIAS")" "$st"
-  chcon "$(stat -c %C "$ALIAS")" "$st"
   sum0=$(md5sum "$ALIAS/persistent_properties" 2>/dev/null)
   cp -p "$ALIAS/persistent_properties" "$st/persistent_properties"
-  chcon "$(stat -c %C "$ALIAS/persistent_properties")" "$st/persistent_properties" 2>/dev/null || true
+  if ! label_as "$ALIAS" "$st" ||
+     ! label_as "$ALIAS/persistent_properties" "$st/persistent_properties"; then
+    umount "$st" 2>/dev/null || true
+    umount "$ALIAS" 2>/dev/null || true
+    return 1
+  fi
   if ! mount --bind "$st" "$PDIR"; then
     ng_err "cover bind failed: $PDIR"
     umount "$st" 2>/dev/null || true
