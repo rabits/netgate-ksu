@@ -19,10 +19,13 @@ $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
   -DNG_RUNDIR="\"$OUT\"" -DNG_PACKAGES_LIST="\"$ROOT/tests/unit/packages.list\"" \
   test_core.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_core"
 $CC $CFLAGS -I"$ROOT/bpf" test_bpf.c -o "$OUT/test_bpf"
+$CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" test_attach.c -o "$OUT/test_attach"
 
 rc=0
 echo "== test_bpf =="
 "$OUT/test_bpf" || rc=1
+echo "== test_attach =="
+"$OUT/test_attach" || rc=1
 echo "== test_core =="
 "$OUT/test_core" "$OUT" || rc=1
 

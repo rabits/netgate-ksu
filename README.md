@@ -52,7 +52,8 @@ netgated (this module's daemon)
   │  stalled browser request can never touch the main loop (the Honor
   │  kernel's event_class_tcp probe busy-spins when a netfilter change and
   │  a TCP send share a process — children therefore proxy, never route).
-  └─ watchdog: re-attach, rebuild DD, PANIC→airplane-on after 3 failures
+  └─ watchdog: re-attach hooks (2 s), rebuild DD (15 s), PANIC→airplane-on
+     after 3 failed repairs in a row
 ```
 
 Anything the BPF layers don't explicitly allow dies at `DD -j DROP` or the
@@ -394,7 +395,8 @@ Changing `upstream_dns` (Settings, `rules.import`, `reload`, factory reset)
 reopens only the upstream sockets — the gate keeps listening, lookups in
 flight are re-sent to the new servers and the answer cache is dropped.
 
-`netgated detach` (also run by `uninstall.sh`) removes the DD chains, every
+`netgated detach` (also run by `uninstall.sh`) stops the daemon (its watchdog
+would put everything back), then removes the DD chains, every
 cgroup program named `netgate` (found through the kernel, so it also cleans
 sets left by a crashed daemon) and the pins under `/sys/fs/bpf/netgate`.
 On start the daemon detaches stale sets the same way after attaching its own.
@@ -498,7 +500,11 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 5. Recommended after late-load: `ksud soft-reboot` — makes the patched netd
    (`system/bin/netd` magic-mount) the *running* binary and removes the
    window where a boot-time netd flush could reorder our chains. The watchdog
-   covers that window either way (<=15 s repair, eBPF keeps enforcing).
+   covers that window either way: a starting netd replaces the cgroup hooks
+   (one program per hook, both sides attach with flags 0), they are back
+   within 2 s and DD keeps filtering meanwhile; DD itself is repaired within
+   15 s. `sepolicy.rule` lets netd reload the filter table while DD holds our
+   `-m bpf` programs — without it netd exits at start and zygote loops.
 
 Note: in enforce mode connectivity *from root itself* is also governed
 (ping to the LAN gateway fails until an allow rule exists — that is the

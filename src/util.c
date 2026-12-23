@@ -182,6 +182,44 @@ int write_file_atomic(const char *path, const char *buf, size_t len)
 	return 0;
 }
 
+/* Stop the process named in pidfile if it really is `comm` (pids get reused):
+ * SIGTERM, then SIGKILL after timeout_ms. 1 = stopped, 0 = none running,
+ * -1 = still there. */
+int stop_daemon(const char *pidfile, const char *comm, int timeout_ms)
+{
+	char *b = NULL, path[64], got[32] = "", want[32];
+	size_t n = 0;
+	if (read_file(pidfile, &b, &n) < 0)
+		return 0;
+	long pid = n ? strtol(b, NULL, 10) : 0;
+	free(b);
+	if (pid <= 1 || pid == getpid())
+		return 0;
+	snprintf(path, sizeof path, "/proc/%ld/comm", pid);
+	snprintf(want, sizeof want, "%.15s\n", comm);
+	FILE *f = fopen(path, "re"); /* read_file() goes by st_size: 0 in /proc */
+	if (!f)
+		return 0;
+	int same = fgets(got, sizeof got, f) && !strcmp(got, want);
+	fclose(f);
+	if (!same)
+		return 0;
+	if (kill((pid_t)pid, SIGTERM) < 0)
+		return errno == ESRCH ? 1 : -1;
+	for (int t = 0; t < timeout_ms; t += 50) {
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 1;
+		usleep(50 * 1000);
+	}
+	kill((pid_t)pid, SIGKILL);
+	for (int t = 0; t < 1000; t += 50) {
+		if (kill((pid_t)pid, 0) < 0 && errno == ESRCH)
+			return 1;
+		usleep(50 * 1000);
+	}
+	return -1;
+}
+
 const char *ip4str(uint32_t raw_net, char out[16])
 {
 	const uint8_t *b = (const uint8_t *)&raw_net; /* little host, addr bytes in order */

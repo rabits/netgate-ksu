@@ -19,6 +19,8 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/prctl.h>
+#include <signal.h>
 
 extern int ng_quiet;
 
@@ -717,6 +719,53 @@ static void test_persist(void)
 	CHECK(o.b && strstr(o.b, "\"global\":{\"ok_ms\":") && !strstr(o.b, "\"pending\":true"),
 	      "status json: %s", o.b ? o.b : "");
 	sb_free(&o);
+}
+
+/* `netgated detach` stops a live daemon first, and only that */
+static pid_t fake_daemon(const char *comm, int ignore_term)
+{
+	int pfd[2];
+	char c;
+	if (pipe(pfd) < 0)
+		return -1;
+	pid_t p = fork();
+	if (p == 0) {
+		prctl(PR_SET_NAME, comm);
+		signal(SIGTERM, ignore_term ? SIG_IGN : SIG_DFL);
+		if (write(pfd[1], "x", 1) != 1)
+			_exit(1);
+		for (;;)
+			pause();
+	}
+	if (read(pfd[0], &c, 1) != 1)
+		p = -1;
+	close(pfd[0]);
+	close(pfd[1]);
+	char path[512], num[32];
+	snprintf(path, sizeof path, "%s/fake.pid", OUTDIR);
+	int n = snprintf(num, sizeof num, "%d", (int)p);
+	write_file_atomic(path, num, (size_t)n);
+	return p;
+}
+
+static void test_stop_daemon(void)
+{
+	char path[512];
+	snprintf(path, sizeof path, "%s/fake.pid", OUTDIR);
+	void (*old)(int) = signal(SIGCHLD, SIG_IGN); /* reaped like under init */
+	unlink(path);
+	CHECK(stop_daemon(path, "netgated", 500) == 0, "no pidfile: nothing to stop");
+	pid_t p = fake_daemon("netgated", 0);
+	CHECK(p > 1 && stop_daemon(path, "netgated", 2000) == 1 && kill(p, 0) < 0, "SIGTERM stops it");
+	CHECK(stop_daemon(path, "netgated", 500) == 0, "stale pidfile");
+	p = fake_daemon("netgated", 1);
+	CHECK(p > 1 && stop_daemon(path, "netgated", 200) == 1 && kill(p, 0) < 0, "SIGKILL after the timeout");
+	p = fake_daemon("someone", 0);
+	CHECK(p > 1 && stop_daemon(path, "netgated", 200) == 0 && kill(p, 0) == 0, "a reused pid is left alone");
+	if (p > 1)
+		kill(p, SIGKILL);
+	unlink(path);
+	signal(SIGCHLD, old);
 }
 
 int main(int argc, char **argv)
@@ -1673,6 +1722,7 @@ int main(int argc, char **argv)
 	test_abx_strict();
 	test_prop_pin();
 	test_persist();
+	test_stop_daemon();
 
 	dns_gate_stop();
 	printf("%d checks, %d failed\n", checks, fails);

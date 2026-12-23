@@ -68,6 +68,7 @@ long long now_ms(void);   /* wall clock */
 long long now_ns(void);   /* CLOCK_MONOTONIC == bpf_ktime_get_ns */
 int read_file(const char *path, char **out, size_t *len);
 int write_file_atomic(const char *path, const char *buf, size_t len);
+int stop_daemon(const char *pidfile, const char *comm, int timeout_ms);
 const char *ip4str(uint32_t raw_net, char out[16]);      /* raw s_addr */
 const char *ip6str(const uint8_t a[16], char out[46]);
 int str2ip4(const char *s, uint32_t *raw_net);
@@ -237,7 +238,7 @@ int  bp_fd_resolved(const char *name);
 int  bp_ring_start(void);
 int  bp_drain_events(void);                    /* event FIFO -> mon.c */
 void bp_pin_all(const char *dir);
-int  bp_verify_attach(void);                   /* watchdog check */
+int  bp_ensure_attached(const char *cgroup_path); /* watchdog: 1 = all live */
 int  bp_xt_ready(void);                        /* xt matchers loaded */
 
 /* ---------- dns.c ---------- */

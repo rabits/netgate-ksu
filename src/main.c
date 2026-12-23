@@ -141,7 +141,8 @@ static int cmd_serve(void)
 	if (persist_init() >= 0)
 		add_fd(ep, persist_fd());
 
-	long long last_watchdog = 0, last_sweep = 0, last_save = 0,
+	int attach_ok = 1;
+	long long last_attach = 0, last_watchdog = 0, last_sweep = 0, last_save = 0,
 	          last_flush = 0, last_poll = 0, last_rescan = now_ms(),
 	          last_hist = now_ms();
 	ng_log("serve: netgated up (mode=%s, radio=%s)",
@@ -192,9 +193,15 @@ static int cmd_serve(void)
 			last_poll = now;
 			radio_poll();
 		}
+		/* a (re)started netd replaces our hooks: put them back at once, a
+		 * failed attempt is repeated at the pace of the watchdog below */
+		if (now - last_attach >= (attach_ok ? 2000 : 15000)) {
+			last_attach = now;
+			attach_ok = bp_ensure_attached("/sys/fs/cgroup");
+			g_d.attach_mask = bp_query_attached();
+		}
 		if (now - last_watchdog >= 15000) {
 			last_watchdog = now;
-			int attach_ok = bp_verify_attach();
 			int anchor_ok = fw_watchdog_check();
 			if (!attach_ok || !anchor_ok) {
 				g_d.anchor_fails++;
@@ -210,7 +217,6 @@ static int cmd_serve(void)
 				g_d.anchor_fails = 0;
 				g_d.panic_airplane = 0;
 			}
-			g_d.attach_mask = bp_query_attached();
 		}
 		if (now - last_sweep >= 5000) {
 			last_sweep = now;
@@ -471,6 +477,9 @@ int main(int argc, char **argv)
 		return persist_pending() ? 1 : 0;
 	}
 	if (argc >= 2 && !strcmp(argv[1], "detach")) {
+		/* a live daemon would put hooks and chains right back */
+		if (stop_daemon(NG_PIDFILE, "netgated", 5000) < 0)
+			fprintf(stderr, "detach: the daemon does not stop\n");
 		fw_remove();
 		int n = bp_detach_named("/sys/fs/cgroup", 0);
 		bp_unpin_all(NG_BPFPIN);

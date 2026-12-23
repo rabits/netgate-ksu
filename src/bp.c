@@ -496,6 +496,32 @@ int bp_load_object(const char *path)
 	return g_nprogs > 0 ? 0 : -1;
 }
 
+/* Attach one program to the cgroup. Plain (flags 0) goes first: netd attaches
+ * its own set that way on every start, and the kernel refuses (EPERM) an
+ * attach whose flags differ from those of the programs already in the slot.
+ * A slot taken with ALLOW_MULTI, possible while it is empty (after `detach`),
+ * would make the next netd exit at start and zygote restart with it, forever.
+ * Plain means the last one in replaces the other: a restarted netd drops
+ * ours, bp_ensure_attached() puts them back. ALLOW_MULTI is only for a slot
+ * somebody else already made multi. */
+static int attach_prog(int cg, const bprog *p)
+{
+	union bpf_attr a;
+	memset(&a, 0, sizeof a);
+	a.target_fd = cg;
+	a.attach_bpf_fd = p->fd;
+	a.attach_type = p->attach;
+	if (sys_bpf(BPF_PROG_ATTACH, &a, sizeof a) == 0)
+		return 0;
+	int e1 = errno;
+	a.attach_flags = BPF_F_ALLOW_MULTI;
+	if (sys_bpf(BPF_PROG_ATTACH, &a, sizeof a) == 0)
+		return 0;
+	ng_log("bpf: attach %s: plain=%s MULTI=%s (type=%d fd=%d cgfd=%d)",
+	       p->sec, strerror(e1), strerror(errno), p->attach, p->fd, cg);
+	return -1;
+}
+
 int bp_attach_all(const char *cgroup_path)
 {
 	int fd = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -506,22 +532,9 @@ int bp_attach_all(const char *cgroup_path)
 	for (int i = 0; i < g_nprogs; i++) {
 		if (!g_progs[i].cgroup)
 			continue;
-		union bpf_attr a;
-		memset(&a, 0, sizeof a);
-		a.target_fd = fd;
-		a.attach_bpf_fd = g_progs[i].fd;
-		a.attach_type = g_progs[i].attach;
-		a.attach_flags = BPF_F_ALLOW_MULTI;
-		if (sys_bpf(BPF_PROG_ATTACH, &a, sizeof a) < 0) {
-			int e1 = errno;
-			a.attach_flags = 0;
-			if (sys_bpf(BPF_PROG_ATTACH, &a, sizeof a) < 0) {
-				ng_log("bpf: attach %s: MULTI=%s plain=%s (type=%d fd=%d cgfd=%d)",
-				       g_progs[i].sec, strerror(e1), strerror(errno),
-				       g_progs[i].attach, g_progs[i].fd, fd);
-				close(fd);
-				return -1;
-			}
+		if (attach_prog(fd, &g_progs[i]) < 0) {
+			close(fd);
+			return -1;
 		}
 		ng_log("bpf: attached %s", g_progs[i].sec);
 	}
@@ -529,10 +542,42 @@ int bp_attach_all(const char *cgroup_path)
 	return 0;
 }
 
+/* Watchdog: put back the programs that are gone (netd replaces them when it
+ * starts). Only the missing ones are touched. Returns 1 when all of ours are
+ * attached afterwards. */
+int bp_ensure_attached(const char *cgroup_path)
+{
+	const int all = (1 << N_CGROUP_PROGS) - 1;
+	int before = bp_query_attached();
+	if (before == all)
+		return 1;
+	int fd = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		ng_log("bpf: open %s: %s", cgroup_path, strerror(errno));
+		return 0;
+	}
+	int put = 0;
+	for (int i = 0; i < g_nprogs; i++) {
+		if (!g_progs[i].cgroup)
+			continue;
+		int live = 0;
+		for (unsigned t = 0; t < N_CGROUP_PROGS; t++)
+			if (SECMAP[t].attach == g_progs[i].attach)
+				live = before >= 0 && (before & (1 << t));
+		if (!live && attach_prog(fd, &g_progs[i]) == 0)
+			put++;
+	}
+	close(fd);
+	int after = bp_query_attached();
+	ng_log("bpf: hooks were replaced (mask %d), re-attached %d, mask now %d",
+	       before, put, after);
+	return after == all;
+}
+
 /* Detach every program named "netgate" attached directly to the cgroup.
  * keep_own: spare the programs this process loaded. Used by `serve` after
- * its own attach (a crashed daemon's set stays attached under
- * BPF_F_ALLOW_MULTI and keeps enforcing its stale maps), and by `detach`
+ * its own attach (in a multi slot a crashed daemon's set stays next to ours
+ * and keeps enforcing its stale maps), and by `detach`
  * (a fresh process: everything of ours goes). Programs of netd and others
  * have other names and are never touched. Returns how many went. */
 static int walk_named(const char *cgroup_path, int detach, int keep_own);
@@ -649,11 +694,6 @@ int bp_query_attached(void)
 	}
 	close(fd);
 	return mask;
-}
-
-int bp_verify_attach(void)
-{
-	return bp_query_attached() == (int)((1u << N_CGROUP_PROGS) - 1);
 }
 
 void bp_pin_all(const char *dir)
