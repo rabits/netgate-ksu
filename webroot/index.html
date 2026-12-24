@@ -165,13 +165,23 @@
         <div><b id="appDetLabel"></b><div class="muted small mono" id="appDetPkg"></div></div></div>
       <div class="hint warn hidden" id="appShared"></div>
     </div>
+    <div class="card hidden" id="appAsk">
+      <div><b>Waiting for your decision</b> <span class="muted small" id="appAskCount"></span>
+        <div class="hint">The app asked for these while it was on screen and no rule covers them.
+        They stay blocked until you allow them; the choice is for this app only.</div></div>
+      <div id="appAskList"></div>
+      <div class="row tight"><label class="small"><input type="checkbox" id="askAll" checked/> Select all</label>
+        <span class="nowrap"><button id="btnAskLater" class="mini sec" title="No rule; do not ask about these for half an hour">Not now</button>
+        <button id="btnAskDeny" class="mini err" title="Block the selected addresses for this app">Reject…</button>
+        <button id="btnAskAllow" class="mini ok" title="Allow the selected addresses for this app">Allow…</button></span></div>
+    </div>
     <div class="card">
       <div><b>Network access for this app</b>
         <div class="hint" id="appModeHint"></div></div>
       <div class="seg wide" id="appModeSeg">
         <button data-mode="default" title="Follow the global default (Settings)">Default</button>
         <button data-mode="allow" title="Everything allowed; add Block rules for exceptions">Allow all</button>
-        <button data-mode="deny" title="Only destinations you allow below">Allow listed</button>
+        <button data-mode="deny" title="Only destinations you allow below; no notifications about the rest">Allow listed</button>
         <button data-mode="ask" title="New domains are held until you answer a prompt">Ask</button>
         <button data-mode="kill" title="No network at all; rules are ignored">Block all</button>
       </div>
@@ -239,6 +249,17 @@
       <div class="hint">Minimum lifetime of an address opened by an allowed domain. DNS TTLs are
       often 60 s; long-lived connections need longer.</div></div>
       <input id="inLearnFloor" size="7"/></div>
+    <div class="row"><div><b>Ask with a notification</b>
+      <div class="hint">When the app on screen is refused an address no rule covers. Never for apps
+      in the background or set to “Allow listed”.</div></div>
+      <select id="selNotify" title="Needs the NetGate companion app, installed with the module">
+        <option value="all">all apps</option>
+        <option value="ask">Ask mode only</option>
+        <option value="off">never</option>
+      </select></div>
+    <div class="row"><label class="small"><input type="checkbox" id="inCard"/>
+      Permanent notification with rules, traffic, allowed and blocked counts</label></div>
+    <div class="hint" id="compNow"></div>
     <button id="btnSaveCfg" title="Write policy.json and apply immediately">Save + apply</button>
   </div>
 

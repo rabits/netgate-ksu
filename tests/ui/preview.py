@@ -22,10 +22,11 @@ WEB = ROOT / "webroot"
 
 def build(tmp: Path) -> Path:
     exe = tmp / "uiserve"
-    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util", "persist", "netdns", "viz"]
+    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util", "persist", "netdns", "viz", "comp"]
     cmd = ["cc", "-D_GNU_SOURCE", "-O1", "-g", "-w",
            f"-I{ROOT}/src", f"-I{ROOT}/bpf", f"-I{ROOT}/tests/unit",
            f'-DNG_RUNDIR="{tmp}"', f'-DNG_PACKAGES_LIST="{HERE}/packages.list"',
+           f'-DNG_PROC="{tmp}/proc"', f'-DNG_TOPAPP="{tmp}/top-app"', f'-DNG_ANSWERS="{tmp}/answers"', '-DNG_WEBUI_CMD="exit 0"', '-DNG_SH="/bin/sh"',
            str(HERE / "uiserve.c"), str(ROOT / "tests/unit/fake_bp.c"),
            str(ROOT / "tests/unit/stubs.c")] + [str(ROOT / f"src/{s}.c") for s in src] + ["-o", str(exe)]
     subprocess.run(cmd, check=True)
@@ -252,6 +253,38 @@ def check(port: int, out: Path) -> int:
                    "no Block all for system")
             c.shot(out / "6_system.png")
 
+            print("[details of a notification]")
+            c.js("fetch('api/test.details').then(r=>r.json())"); wait(3.5)
+            expect(text("#appDetPkg") == "org.example.browser", "the open page jumps to the app: " + text("#appDetPkg"))
+            a = text("#appAskList")
+            expect(a.count("static-assets.shop.example") == 13 and "192.0.2.200" in a and "address without a name" in a,
+                   "every address is listed")
+            expect("203.0.113.101" in a and "port 443" in a, "with what is known about it")
+            expect("a notification lets you decide" in text("#appModeHint"), "mode hint mentions the notification")
+            c.shot(out / "6_decide.png")
+            pick = lambda n: c.js(f"document.querySelectorAll('#appAskList [data-ask]')[{n}].click()")
+            pick(0); pick(13)
+            expect(not c.js("document.getElementById('askAll').checked"), "not everything is selected")
+            click("#btnAskAllow"); wait(0.3)
+            m = text("#modalBox")
+            expect("Allow 12 addresses?" in m and "cdn2." in m and "cdn1.static" not in m and "192.0.2.200" not in m,
+                   "the dialog names exactly the selected ones")
+            c.shot(out / "6_decide_confirm.png")
+            click("#mAskNo"); wait(0.3)
+            expect(text("#appAskCount") == "(14)", "cancel decides nothing")
+            wait(3)
+            expect(c.js("askPicked().length") == 12, "a poll keeps the selection")
+            click("#btnAskAllow"); wait(0.3); click("#mAskYes"); wait()
+            expect("allowed 12 addresses" in text("#toast"), f"allowed: {text('#toast')!r}")
+            expect(text("#appAskCount") == "(2)", "two are left")
+            click("#askAll"); wait(0.2); click("#btnAskDeny"); wait(0.3); click("#mAskYes"); wait()
+            expect("blocked 2 addresses" in text("#toast"), f"rejected: {text('#toast')!r}")
+            expect(c.js("document.getElementById('appAsk').classList.contains('hidden')"), "nothing left to decide")
+            r = text("#appRules")
+            expect("=cdn2.static-assets.shop.example" in r and "192.0.2.200" in r, "rules are listed")
+            click("nav button[data-tab=status]"); wait(3)
+            expect(c.js("document.getElementById('tab-status').classList.contains('on')"), "the jump happens once")
+
             print("[monitor + prompt]")
             click("nav button[data-tab=monitor]"); wait(3)
             expect("sync.notes.example" in text("#promptList"), "prompt shown")
@@ -273,7 +306,13 @@ def check(port: int, out: Path) -> int:
             c.shot(out / "8_rules.png")
             click("nav button[data-tab=settings]"); wait()
             expect(c.js("document.getElementById('inLearnFloor').value") == "3600", "settings loaded")
+            expect(c.js("document.getElementById('selNotify').value") == "all" and c.js("document.getElementById('inCard').checked"),
+                   "notification settings")
+            expect("installed" in text("#compNow"), "companion state: " + text("#compNow"))
             c.shot(out / "9_settings.png")
+            c.js("document.getElementById('selNotify').value='ask';document.getElementById('inCard').checked=false"); click("#btnSaveCfg"); wait()
+            s = c.js("fetch('api/status').then(r=>r.json()).then(r=>JSON.stringify(r.companion))")
+            expect('"notify":"ask"' in s and '"status_card":false' in s, "settings saved: " + s)
 
             errs = c.errors()
             for e in errs:

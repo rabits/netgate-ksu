@@ -148,6 +148,8 @@ void mon_push(const struct ng_event *e)
 	    e->reason == NG_EV_MONITOR)
 		hist_note(e->uid, m->host, e->fam, addr, e->proto, e->dport,
 		          e->reason != NG_EV_DENY, HK_CONN, e->rule_id);
+	if (e->reason == NG_EV_DENY && !e->rule_id)
+		comp_note(e->uid, m->host, m->ipstr, 0);
 }
 
 void mon_push_dns(uint32_t uid, const char *qname, uint16_t qtype, int verdict,
@@ -175,6 +177,8 @@ void mon_push_dns(uint32_t uid, const char *qname, uint16_t qtype, int verdict,
 	if (uid != NG_UID_NONE)
 		hist_note(uid, qname, 0, NULL, 17, 53, verdict != NG_DNS_REFUSE,
 		          HK_DNS, rule_id);
+	if (verdict == NG_DNS_ASK || (verdict == NG_DNS_REFUSE && !rule_id))
+		comp_note(uid, qname, NULL, verdict == NG_DNS_ASK);
 }
 
 static void evt_json(sbuf *o, const mon_evt *m)
@@ -295,6 +299,22 @@ void mon_stats_json(sbuf *o)
 	sb_puts(o, "]}");
 }
 
+void mon_totals(unsigned long long *allowed, unsigned long long *denied)
+{
+	struct ng_stats st;
+	uint32_t key, nk;
+	int guard = 0, have = bp_next("stats", NULL, &nk) == 0;
+	*allowed = *denied = 0;
+	while (have && guard++ < 65536) {
+		key = nk;
+		if (bp_get("stats", &key, &st) == 0) {
+			*allowed += st.allowed;
+			*denied += st.denied;
+		}
+		have = bp_next("stats", &key, &nk) == 0;
+	}
+}
+
 /* ---- prompts ---- */
 static prompt *p_list;
 static uint32_t p_next = 1;
@@ -353,6 +373,14 @@ void prompt_answer(uint32_t id, int allow, uint32_t rule_id)
 		}
 }
 
+/* a rule was made for this name elsewhere (notification, app page) */
+void prompt_settle(uint32_t uid, const char *host, int allow, uint32_t rule_id)
+{
+	for (prompt *p = p_list; p; p = p->next)
+		if (p->uid == uid && !p->decided && !strcmp(p->host, host))
+			prompt_answer(p->id, allow, rule_id);
+}
+
 void prompts_expire(int timeout_ms, int allow_on_timeout)
 {
 	long long now = now_ms();
@@ -375,7 +403,9 @@ void prompts_expire(int timeout_ms, int allow_on_timeout)
 void mon_prompts_json(sbuf *o)
 {
 	long long now = now_ms();
-	sb_puts(o, "{\"prompts\":[");
+	sb_puts(o, "{\"goto\":");
+	comp_goto_json(o);
+	sb_puts(o, ",\"prompts\":[");
 	int first = 1;
 	for (prompt *p = p_list; p; p = p->next) {
 		if (p->decided)

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NetGate</string>
+    <string name="channel">Network requests</string>
+    <string name="channel_desc">An app on screen asks for an address no rule covers</string>
+    <string name="title">%1$s wants network access</string>
+    <plurals name="more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
+    <plurals name="not_shown">
+        <item quantity="one">…and %1$d more</item>
+        <item quantity="other">…and %1$d more</item>
+    </plurals>
+    <string name="see_details">Too many to list here: decide in Details</string>
+    <string name="details">Details</string>
+    <string name="reject">Reject</string>
+    <string name="allow">Allow</string>
+
+    <string name="status_channel">Protection status</string>
+    <string name="status_channel_desc">Permanent card: NetGate is running and what it has done</string>
+    <string name="status_on">NetGate protects this phone</string>
+    <string name="status_monitor">NetGate: watching only</string>
+    <string name="status_fault">NetGate: protection incomplete</string>
+    <plurals name="rules">
+        <item quantity="one">%1$d rule</item>
+        <item quantity="other">%1$d rules</item>
+    </plurals>
+    <!-- blocked, allowed, "8 rules" -->
+    <string name="status_line">%1$s blocked · %2$s allowed · %3$s</string>
+    <string name="status_line_monitor">%1$s would be blocked · %2$s allowed · %3$s</string>
+    <!-- "8 rules", allowed, blocked, received, sent -->
+    <string name="status_text">%1$s active\nConnections: %2$s allowed, %3$s blocked\nTraffic: %4$s received, %5$s sent</string>
+    <string name="status_text_monitor">Monitor mode: nothing is blocked\n%1$s active\nConnections: %2$s allowed, %3$s would be blocked\nTraffic: %4$s received, %5$s sent</string>
+</resources>

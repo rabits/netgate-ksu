@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <sys/stat.h>
 #include "ng.h"
 #include "fake_bp.h"
 
@@ -89,6 +90,38 @@ static void seed(void)
 	prompt_new(10123, "sync.notes.example", "A", &pid);
 }
 
+static void put(const char *path, const char *text)
+{
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fputs(text, f);
+		fclose(f);
+	}
+}
+
+/* the browser app is on screen and asks for more than a notification can
+ * list; the user presses Details in it (the key does not matter for that) */
+static void details(sbuf *o)
+{
+	mkdir(NG_PROC, 0700);
+	mkdir(NG_PROC "/7", 0700);
+	put(NG_PROC "/7/oom_score_adj", "0\n");
+	put(NG_PROC "/7/status", "Name:\tbrowser\nUid:\t10120\t10120\t10120\t10120\n");
+	put(NG_TOPAPP, "7\n");
+	for (int i = 1; i <= 13; i++) {
+		char h[64], ip[32];
+		snprintf(h, sizeof h, "cdn%d.static-assets.shop.example", i);
+		snprintf(ip, sizeof ip, "203.0.113.%d", 100 + i);
+		dns(10120, h, NG_DNS_OPEN, 0, ip);
+		conn(10120, ip, 443, 0, 0, "browser");
+	}
+	conn(10120, "192.0.2.200", 5228, 0, 0, "browser");
+	mkdir(NG_ANSWERS, 0700);
+	put(NG_ANSWERS "/00000000-10120-1f.details", "");
+	comp_on_event();
+	sb_puts(o, "{\"ok\":true}");
+}
+
 static int rd_frame(char **out, size_t *len)
 {
 	size_t n;
@@ -122,6 +155,7 @@ int main(int argc, char **argv)
 	pol_apply_bpf();
 	fw_rebuild(1);
 	seed();
+	comp_init();
 	char *req;
 	size_t len;
 	while (rd_frame(&req, &len) == 0) {
@@ -132,7 +166,10 @@ int main(int argc, char **argv)
 			body = req + len;
 		sbuf o;
 		sb_init(&o);
-		api_route(req, body, strlen(body), &o);
+		if (!strcmp(req, "test.details"))
+			details(&o);
+		else
+			api_route(req, body, strlen(body), &o);
 		if (pol_take_dirty())
 			pol_apply_bpf();
 		printf("%zu\n", o.len);

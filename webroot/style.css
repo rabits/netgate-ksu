@@ -219,3 +219,9 @@ table.vt { width: 100%; border-collapse: collapse; font-size: .74rem; }
 .bdot { white-space: nowrap; }
 /* checkboxes keep their own size (the input rule above is for text fields) */
 input[type=checkbox] { width: auto; padding: 0; margin: 0 8px 0 0; vertical-align: middle; }
+
+/* addresses waiting for a decision */
+.ask { display: flex; gap: 10px; align-items: flex-start; }
+.ask .mono { overflow-wrap: anywhere; }
+.asklist { max-height: 40vh; overflow-y: auto; overflow-wrap: anywhere; margin: 6px 0; }
+button:disabled { opacity: .45; }

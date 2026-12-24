@@ -12,28 +12,47 @@ CFLAGS="-D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compa
 
 SRC_CORE="$ROOT/src/pol.c $ROOT/src/plane.c $ROOT/src/dns.c $ROOT/src/mon.c \
   $ROOT/src/hist.c $ROOT/src/fw.c $ROOT/src/route.c $ROOT/src/json.c $ROOT/src/util.c \
-  $ROOT/src/persist.c $ROOT/src/netdns.c $ROOT/src/viz.c"
+  $ROOT/src/persist.c $ROOT/src/netdns.c $ROOT/src/viz.c $ROOT/src/comp.c"
 
-echo "== build =="
-$CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
+# the programs share nothing: built and run side by side, printed in turn
+COMP=$OUT/comp
+mkdir -p "$COMP"
+pids=()
+bg() { local n=$1; shift; { "$@"; } >"$OUT/$n.txt" 2>&1 & pids+=("$n:$!"); }
+wait_all() {
+  local e ok=0
+  for e in "${pids[@]}"; do
+    wait "${e#*:}" || ok=1
+    echo "== ${e%%:*} =="; cat "$OUT/${e%%:*}.txt"
+  done
+  pids=()
+  return $ok
+}
+
+bg build_core $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
   -DNG_RUNDIR="\"$OUT\"" -DNG_PACKAGES_LIST="\"$ROOT/tests/unit/packages.list\"" \
   test_core.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_core"
-$CC $CFLAGS -I"$ROOT/bpf" test_bpf.c -o "$OUT/test_bpf"
-$CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" test_attach.c -o "$OUT/test_attach"
+bg build_comp $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
+  -DNG_RUNDIR="\"$COMP\"" -DNG_PACKAGES_LIST="\"$ROOT/tests/ui/packages.list\"" \
+  -DNG_SH='"/bin/sh"' -DNG_CONTENT="\"$COMP/content\"" -DNG_WEBUI_CMD="\"echo opened >> $COMP/webui.log\"" \
+  -DNG_ANSWERS="\"$COMP/answers\"" -DNG_PROC="\"$COMP/proc\"" -DNG_TOPAPP="\"$COMP/top-app\"" \
+  test_comp.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_comp"
+bg build_bpf $CC $CFLAGS -I"$ROOT/bpf" test_bpf.c -o "$OUT/test_bpf"
+bg build_attach $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" test_attach.c -o "$OUT/test_attach"
+wait_all || { echo "UNIT TESTS FAILED (build)"; exit 1; }
 
 rc=0
-echo "== test_bpf =="
-"$OUT/test_bpf" || rc=1
-echo "== test_attach =="
-"$OUT/test_attach" || rc=1
-echo "== test_core =="
-"$OUT/test_core" "$OUT" || rc=1
+bg test_bpf "$OUT/test_bpf"
+bg test_attach "$OUT/test_attach"
+bg test_comp "$OUT/test_comp" "$COMP"
+bg test_core "$OUT/test_core" "$OUT"
+wait_all || rc=1
 
 echo "== JSON validity =="
 python3 - "$OUT" <<'EOF' || rc=1
 import json, pathlib, sys
 bad = 0
-files = sorted(pathlib.Path(sys.argv[1]).glob("api_*.json"))
+files = sorted(pathlib.Path(sys.argv[1]).rglob("api_*.json"))
 for p in files:
     try:
         json.loads(p.read_text())

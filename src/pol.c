@@ -456,6 +456,8 @@ static void pol_defaults(void)
 	g_pol.cache_ttl_floor = 60;
 	g_pol.viz_retention_s = VIZ_RETENTION_DEFAULT;
 	g_pol.viz_capture = VIZ_CAP_AUTO;
+	g_pol.notify = NOTIFY_ALL;
+	g_pol.status_card = 1;
 	g_pol.next_rule_id = 1;
 }
 
@@ -536,6 +538,9 @@ static int pol_load_buf(const char *buf, size_t len)
 	                                  VIZ_RETENTION_DEFAULT);
 	int cap = viz_cap_parse(jstr(root, "viz_capture"));
 	g_pol.viz_capture = cap < 0 ? VIZ_CAP_AUTO : cap;
+	int nt = notify_parse(jstr(root, "notify"));
+	g_pol.notify = nt < 0 ? NOTIFY_ALL : nt;
+	g_pol.status_card = jbool(root, "status_card", 1);
 
 	g_pol.upstream_network = jbool(root, "upstream_network", 0);
 	jval *ups = jobj_get(root, "upstream_dns");
@@ -769,6 +774,8 @@ void pol_json_dump(sbuf *o)
 	sb_printf(o, "  \"prompt_timeout_ms\": %d,\n  \"on_timeout_allow\": %s,\n",
 	          g_pol.prompt_timeout_ms,
 	          g_pol.on_timeout_allow ? "true" : "false");
+	sb_printf(o, "  \"notify\": \"%s\",\n  \"status_card\": %s,\n",
+	          notify_name(g_pol.notify), g_pol.status_card ? "true" : "false");
 	sb_printf(o, "  \"dns_open_default\": %s,\n  \"learn_floor_s\": %lld,\n"
 	             "  \"cache_ttl_floor\": %lld,\n  \"viz_retention_s\": %d,\n"
 	             "  \"viz_capture\": \"%s\",\n",

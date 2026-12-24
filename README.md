@@ -124,6 +124,45 @@ edit never leaves an instant in which allowed apps lose their rows.
    **Recent activity** the live events of this app. Monitor prompts and the
    event details link to the same page.
 
+## Notifications (companion app)
+
+The module installs a small app, `io.stateoftheart.netgate` (`companion/`),
+that only draws notifications. It has no internet permission and decides
+nothing; `src/comp.c` in the daemon does.
+
+* **Status card** — permanent and silent: state, active rules, allowed and
+  blocked connections, bytes through Wi-Fi and mobile data since the daemon
+  started. Refreshed every 2 min while the phone is in use, every 10 min
+  otherwise. Each update expires by itself, so a daemon that died takes the
+  card with it. A tap opens the WebUI.
+* **Questions** — when the app **on screen** is refused an address no rule
+  covers: *Details*, *Reject*, *Allow*.
+  * Allow / Reject make exact rules (`=host`, or the address if no name is
+    known) for the listed addresses and this app only. Addresses the app
+    asked for after the notification was drawn are asked about separately.
+  * More addresses than a notification can show: only *Details*. It opens
+    the app's page in the WebUI, where **Waiting for your decision** lists
+    them all; the choice there is confirmed once more.
+  * No answer: they stay blocked and no rule is made. The notification
+    leaves after 10 min, the address is forgotten after 30.
+  * An app fails at once when it is refused; after *Allow* it may need to
+    retry. In **ask** mode the lookup waits for the answer instead
+    (`prompt_timeout_ms`), and an answer given later still makes the rule.
+  * Not asked about: apps in the background, system uids, apps set to
+    "Allow listed" by hand, "Block all", monitor mode.
+
+Settings: `notify` = `all` (default) | `ask` (only apps in ask mode) | `off`;
+`status_card` = `true` | `false`.
+
+How they talk: netgated calls the app's content provider (`content call`,
+guarded by a signature permission that only root passes). MagicOS refuses to
+start an app for a broadcast, even one from root, but allows a provider call,
+so no "App launch" setting is needed. The app answers with an empty file in
+its private `files/answers`, watched with inotify. The app on screen is read
+from the `top-app` cpuset and `oom_score_adj`. The WebUI is opened by
+`scripts/open_webui.sh`, which knows BakaSU's activity; edit it for another
+manager.
+
 ## WebUI: the network map (Monitor → Map)
 
 A picture of what the phone's network is doing: apps on the left, netgate in
@@ -365,6 +404,8 @@ The device comes back boot-in-airplane, protected by default.
 | `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
 | `webroot/` | KernelSU WebUI (status, apps, rules, live monitor + network map `viz.js`, prompts, stats) |
 | `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
+| `companion/netgate-companion.apk` | companion app (status card, access questions); sources in `companion/`, installed by `customize.sh` |
+| `scripts/open_webui.sh` | opens this module's WebUI in the root manager (Details) |
 | `action.sh` / `service.sh` / `autostart.sh` | lifecycle |
 
 ## Build & install
@@ -377,6 +418,13 @@ The device comes back boot-in-airplane, protected by default.
 
 `build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...` and the unpacked ROM
 (`ROM_NETD=...` env to override the source netd path).
+
+The companion app is built by `companion/build.sh` (SDK platform 36 and
+build-tools, JDK) and signed with the release keystore: it asks for the
+password on the terminal and passes it on through pipes only.
+`KEYSTORE`/`KEY_ALIAS` select another key. `build.sh` runs it only when the
+sources in `companion/` are newer than `companion/out/netgate-companion.apk`.
+An update must be signed with the same key, or Android refuses it.
 
 **Where the gate forwards lookups.** Settings → "Use the network's DNS
 servers" (`upstream_network`, on in the shipped policy) sends them to the
@@ -405,7 +453,7 @@ On start the daemon detaches stale sets the same way after attaching its own.
 
 | Suite | Runs on | Command |
 |---|---|---|
-| unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, API replies (validated as JSON), ASan+UBSan |
+| unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, companion app protocol (who is asked, what an answer covers), API replies (validated as JSON), ASan+UBSan |
 | WebUI | build host | `python3 tests/ui/preview.py check` — real `app.js` against a seeded backend (`tests/ui/uiserve.c`) in headless Chromium; screenshots in `tests/ui/out`. `serve` instead of `check` for a browsable preview |
 | device | phone + ESP32 probe | `python3 tests/device/run_tests.py [--stage manual\|installed]` |
 | performance | phone | `tests/device/ngbench.c` (build it with the NDK like `netgated`; usage at the top of the file) — see [Performance](#performance) |

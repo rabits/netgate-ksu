@@ -1,4 +1,5 @@
 /out
+/companion/out
 /tests/device/out
 /tests/ui/out
 /tests/unit/out

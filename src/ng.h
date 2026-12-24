@@ -28,6 +28,8 @@
 #define NG_MONITOR_LOG  NG_RUNDIR "/monitor.jsonl"
 #define NG_HISTORY      NG_RUNDIR "/history.tsv"
 #define NG_DAEMON_LOG   NG_RUNDIR "/netgated.log"
+/* the companion app (companion/): package and provider authority */
+#define NG_COMPANION    "io.stateoftheart.netgate"
 #ifndef NG_PACKAGES_LIST
 #define NG_PACKAGES_LIST "/data/system/packages.list"
 #endif
@@ -157,6 +159,9 @@ typedef struct {
 	int upstream_network;             /* forward to the default network's own
 	                                     DNS servers (DHCP); upstream[] is the
 	                                     fallback (netdns.c) */
+	int notify;                       /* NOTIFY_*: which refused addresses
+	                                     raise a notification (comp.c) */
+	int status_card;                  /* the permanent notification */
 	long long cache_ttl_floor;        /* negative-cache seconds */
 	long long learn_floor_s;          /* learned IP lifetime floor */
 
@@ -332,6 +337,7 @@ void mon_push(const struct ng_event *e);
 void mon_push_dns(uint32_t uid, const char *qname, uint16_t qtype, int verdict,
                   uint32_t rule_id, const uint8_t *q, size_t qlen);
 void mon_json(sbuf *o, long long since_ms, int limit, uint32_t uid_filter);
+void mon_totals(unsigned long long *allowed, unsigned long long *denied);
 void mon_stats_json(sbuf *o);
 void mon_agg_json(sbuf *o, long long since_ms);
 void mon_flush_file(const char *path);
@@ -361,8 +367,32 @@ void prompt_new(uint32_t uid, const char *host, const char *qtype, uint32_t *pid
 int  prompt_get(uint32_t id, int *decided, long long *created);
 const prompt *prompt_find(uint32_t id);
 void prompt_answer(uint32_t id, int allow, uint32_t rule_id);
+void prompt_settle(uint32_t uid, const char *host, int allow, uint32_t rule_id);
 void mon_prompts_json(sbuf *o);
 void prompts_expire(int timeout_ms, int allow_on_timeout);
+
+/* ---------- comp.c (companion app: notifications) ---------- */
+enum { NOTIFY_OFF = 0,  /* never ask */
+       NOTIFY_ASK = 1,  /* only apps in ask mode */
+       NOTIFY_ALL = 2 };/* and apps that just follow the deny default */
+const char *notify_name(int n);
+int  notify_parse(const char *s);            /* -1 unknown */
+int  comp_init(void);                        /* inotify fd, -1 failed */
+int  comp_fd(void);
+void comp_on_event(void);
+void comp_tick(long long now);
+void comp_stop(void);
+void comp_clear(void);
+int  comp_installed(void);
+/* an address no rule covers was refused (asked 0) or is held (1);
+ * host may be empty, then ip is the name */
+void comp_note(uint32_t uid, const char *host, const char *ip, int asked);
+void comp_forget(uint32_t uid, const char *host);
+void comp_traffic(unsigned long long *rx, unsigned long long *tx);
+void comp_asks_json(sbuf *o, uint32_t uid);
+int  comp_answer(uint32_t uid, const char *decision, jval *dests, sbuf *o);
+void comp_goto_json(sbuf *o);                /* page to open: {id,pkg} or null */
+void comp_json(sbuf *o);                     /* "companion":{...} */
 
 /* ---------- hist.c (per-app destination history) ---------- */
 enum hist_kind { HK_DNS = 1, HK_CONN = 2 };

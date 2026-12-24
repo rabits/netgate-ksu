@@ -15,7 +15,17 @@ if [ "x${ROM_NETD}" = x ]; then
     exit 1
 fi
 
-mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot"
+mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot" "$OUT/companion"
+
+echo "== companion app =="
+APK=companion/out/netgate-companion.apk
+# signed with the release key: made again (this asks for the keystore
+# password) only when its sources are newer than the APK
+if [ ! -f "$APK" ] || [ -n "$(find companion -path companion/out -prune -o -type f -newer "$APK" -print)" ]; then
+	companion/build.sh
+fi
+cp "$APK" "$OUT/companion/"
+echo "$APK"
 
 echo "== bpf object =="
 "$CC" --target=bpfel -D__BPF__ --sysroot="$SYS" -O2 -Wall -Werror \
@@ -24,7 +34,7 @@ echo "== bpf object =="
 	-c bpf/netgate_obs.bpf.c -o "$OUT/bpf/netgate_obs.bpf.o" $BPF_INC
 
 echo "== netgated (static aarch64) =="
-SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c src/netdns.c src/viz.c"
+SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c src/netdns.c src/viz.c src/comp.c"
 "$CC" --target=aarch64-linux-android$ANDROID_API --sysroot="$SYS" \
 	-O2 -Wall -Wextra -Wno-unused-parameter -static \
 	-Isrc -Ibpf $SRC -o "$OUT/bin/netgated"

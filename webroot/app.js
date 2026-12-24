@@ -239,6 +239,7 @@ async function loadAppDetail() {
   if (pkg !== curApp) return;
   if (!d.ok) { $('appDests').innerHTML = `<div class="err">${esc(d.error)}</div>`; return; }
   curAppData = d;
+  if (!stStatus) await loadStatus(); /* opened straight from a notification */
   const name = pkg === 'system' ? 'System services (uid < 10000)' : pkg.startsWith('uid:') ? uidName(d.uid) : labelOf(pkg, d.label);
   $('appDetLabel').textContent = name;
   $('appDetPkg').textContent = pkg;
@@ -262,15 +263,83 @@ async function loadAppDetail() {
     : eff === 'allow' ? 'Everything is allowed. Use “Block” on destinations you want to cut.'
     : eff === 'kill' ? 'No network at all — rules below are ignored while this is selected.'
     : eff === 'ask' ? 'New domains are held for your answer (Monitor tab › prompts). Listed rules apply first.'
-    : 'Only destinations you allow below can be reached.' + (d.explicit ? '' : ` (following the global default “${esc(d.default)}”)`);
+    : 'Only destinations you allow below can be reached.' + (d.explicit ? ' Anything else is refused without asking.' : ` (following the global default “${esc(d.default)}”)`
+      + (asksOn() ? ' If it asks for something else while on screen, a notification lets you decide.' : ''));
   renderAppDests();
   renderAppRules();
+  loadAsks();
   const ln = d.learned || [];
   $('appLearnCount').textContent = ln.length ? `(${ln.length})` : '';
   $('appLearned').innerHTML = ln.length ? ln.map(l =>
     `<div class="${l.active ? '' : 'muted'}">${esc(l.ip)} ← ${esc(l.host)} · r${l.rule_id} · ${l.ttl_s > 0 ? Math.round(l.ttl_s / 60) + ' min left' : 'expiring'}${l.active ? '' : ' (rule off)'}</div>`).join('')
     : '<span class="muted">none — allowed domains open addresses as the app looks them up</span>';
 }
+
+/* addresses waiting for a decision (notification → Details leads here) */
+let askList = [], askOver = 0, askOff = new Set(), askFor = null, askBusy = false;
+const asksOn = () => { const c = (stStatus || {}).companion; return !!(c && c.installed && c.notify === 'all'); };
+async function loadAsks() {
+  const pkg = curApp;
+  if (!pkg || pkg === 'system' || askBusy) return;
+  const r = await ctl('asks', pkg.startsWith('uid:') ? { uid: +pkg.slice(4) } : { pkg });
+  if (pkg !== curApp || !r.ok || askBusy) return;
+  if (askFor !== pkg) { askOff = new Set(); askFor = pkg; }
+  const g = (r.asks || [])[0];
+  askList = g ? g.dests.map(x => x.dest) : [];
+  askOver = g ? g.over : 0;
+  renderAsks();
+}
+function renderAsks() {
+  $('appAsk').classList.toggle('hidden', !askList.length);
+  $('appAskCount').textContent = askList.length ? `(${askList.length}${askOver ? '+' : ''})` : '';
+  const seen = new Map(((curAppData && curAppData.dests) || []).map(x => [x.dest, x]));
+  const html = askList.map((h, i) => {
+    const x = seen.get(h) || {};
+    const meta = [x.ip && x.ip !== h ? `<span class="mono">${esc(x.ip)}</span>` : '', isIp(h) ? 'address without a name' : '',
+                  (x.ports || []).length ? 'port ' + x.ports.join(', ') : ''].filter(Boolean).join(' · ');
+    return `<label class="dest ask"><input type="checkbox" data-ask="${i}" ${askOff.has(h) ? '' : 'checked'}/>
+      <span><span class="mono">${esc(h)}</span>${meta ? `<br><span class="muted small">${meta}</span>` : ''}</span></label>`;
+  }).join('') + (askOver ? '<div class="hint">There were more than fit here: they are asked about again after this answer.</div>' : '');
+  if ($('appAskList').dataset.html !== html) { /* do not redraw under the user's finger */
+    $('appAskList').innerHTML = html;
+    $('appAskList').dataset.html = html;
+    document.querySelectorAll('#appAskList [data-ask]').forEach(b => b.onchange = () => {
+      const h = askList[+b.dataset.ask];
+      if (b.checked) askOff.delete(h); else askOff.add(h);
+      askButtons();
+    });
+  }
+  askButtons();
+}
+const askPicked = () => askList.filter(h => !askOff.has(h));
+function askButtons() {
+  const n = askPicked().length;
+  $('askAll').checked = n === askList.length;
+  ['btnAskLater', 'btnAskDeny', 'btnAskAllow'].forEach(b => { $(b).disabled = !n; });
+}
+$('askAll').onchange = e => { askOff = new Set(e.target.checked ? [] : askList); $('appAskList').dataset.html = ''; renderAsks(); };
+async function answerAsks(decision, dests) {
+  askBusy = true;
+  const r = await ctl('asks.answer', { pkg: curApp, decision, dests });
+  askBusy = false;
+  toast(!r.ok ? 'failed: ' + r.error : decision === 'later' ? 'not now' :
+    ruleMsg(r, `${decision === 'allow' ? 'allowed' : 'blocked'} ${r.rules} address${r.rules === 1 ? '' : 'es'}`));
+  loadAppDetail();
+}
+function confirmAsks(decision) {
+  const l = askPicked(), allow = decision === 'allow'; /* exactly what the dialog shows */
+  if (!l.length) return;
+  modal(`<h3>${allow ? 'Allow' : 'Block'} ${l.length} address${l.length === 1 ? '' : 'es'}?</h3>
+    <p class="small">For <b>${esc(labelOf(curApp))}</b> only. ${allow ? 'Subdomains are not included.' : 'You will not be asked about them again.'}</p>
+    <div class="asklist mono small">${l.map(esc).join('<br>')}</div>
+    <div class="row"><button id="mAskYes" class="${allow ? 'ok' : 'err'}">${allow ? 'Allow' : 'Block'}</button>
+    <button id="mAskNo" class="sec">Cancel</button></div>`);
+  $('mAskNo').onclick = closeModal;
+  $('mAskYes').onclick = () => { closeModal(); answerAsks(decision, l); };
+}
+$('btnAskAllow').onclick = () => confirmAsks('allow');
+$('btnAskDeny').onclick = () => confirmAsks('deny');
+$('btnAskLater').onclick = () => answerAsks('later', askPicked());
 
 function destStatus(x, d) {
   if (x.cover) {
@@ -474,10 +543,18 @@ function evtRow(e, ei) {
       <div class="row tight"><span class="mono small ell">${esc(dst)}${e.reason !== 'dnsq' && e.port ? ':' + e.port : ''} <span class="muted">${proto}${e.host && e.ip && e.reason !== 'dnsq' ? ' · ' + esc(e.ip) : ''}</span></span>
       <span class="muted small nowrap">${new Date(e.ts).toLocaleTimeString()}${ei !== undefined ? ` <button class="mini" data-i="${ei}" title="Details">ⓘ</button>` : ''}</span></div></div>`;
 }
+let lastGoto = 0;
 async function pollMonitor() {
   const vis = $('tab-monitor').classList.contains('on');
   const p = await ctl('prompts');
   if (p.prompts) renderPrompts(p.prompts);
+  if (p.goto && p.goto.id !== lastGoto) { /* Details in a notification */
+    lastGoto = p.goto.id;
+    closeModal();
+    if (p.goto.pkg) openApp(p.goto.pkg); else showTab('status');
+  } else if ($('tab-apps').classList.contains('on') && curApp) {
+    loadAsks();
+  }
   if (!vis || monPaused || monView !== 'live') return;
   const r = await ctl('monitor', { since: monSince, limit: 150 });
   const evs = r.events || [];
@@ -646,10 +723,15 @@ async function loadSettings() {
   $('inTimeout').value = r.prompt_timeout_ms;
   $('inTimeoutAllow').checked = !!r.on_timeout_allow;
   $('inLearnFloor').value = r.learn_floor_s ?? 3600;
+  $('selNotify').value = r.notify || 'all';
+  $('inCard').checked = r.status_card !== false;
 }
 async function showUpstreamNow() {
   const s = await ctl('status');
   const d = (s && s.dns) || {};
+  const co = (s && s.companion) || {};
+  $('compNow').innerHTML = !co.installed ? '<span class="warn">The NetGate companion app is not installed: no notifications. Install the module again to get it back.</span>'
+    : co.error ? `<span class="warn">Companion app: ${esc(co.error)}</span>` : 'Companion app: installed';
   const act = (d.active || []).join(', ') || 'none';
   let why = d.source === 'network' ? `from ${d.net_iface || 'the network'}` : 'the list below';
   if (d.upstream_network && d.source !== 'network')
@@ -664,6 +746,7 @@ $('btnSaveCfg').onclick = async () => {
                  learn_floor_s: +$('inLearnFloor').value || 0,
                  upstream_dns: $('inUpstream').value.split(',').map(s => s.trim()).filter(Boolean),
                  upstream_network: $('inUpNet').checked,
+                 notify: $('selNotify').value, status_card: $('inCard').checked,
                  dns_open_default: $('inDnsOpen').checked };
   const r = await ctl('config.set', body);
   toast(r.ok ? 'config saved + applied' : 'failed: ' + r.error);
@@ -724,6 +807,9 @@ if (HTTP && !TOKEN) {
 }
 loadStatus(); setMonView(localStorage.getItem('ng_monview') || 'map'); pollMonitor();
 setInterval(pollMonitor, 2500);
+/* back on screen, perhaps through Details: do not wait for the next poll */
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollMonitor(); });
+window.addEventListener('focus', pollMonitor);
 setInterval(() => {
   const vis = id => $('tab-' + id).classList.contains('on');
   if (vis('status')) loadStatus();

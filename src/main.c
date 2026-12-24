@@ -140,6 +140,8 @@ static int cmd_serve(void)
 	/* carry settings/property writes to disk behind the boot pins */
 	if (persist_init() >= 0)
 		add_fd(ep, persist_fd());
+	if (comp_init() >= 0)
+		add_fd(ep, comp_fd());
 
 	int attach_ok = 1;
 	long long last_attach = 0, last_watchdog = 0, last_sweep = 0, last_save = 0,
@@ -174,6 +176,8 @@ static int cmd_serve(void)
 				dns_gate_handle_tcp(fd);
 			} else if (fd == persist_fd()) {
 				persist_on_event();
+			} else if (fd == comp_fd()) {
+				comp_on_event();
 			} else {
 				int idx = dns_upstream_idx(fd);
 				if (idx >= 0)
@@ -189,6 +193,7 @@ static int cmd_serve(void)
 		netdns_tick(now);
 		viz_tick(now);
 		persist_tick(now);
+		comp_tick(now);
 		if (!g_d.no_radio && now - last_poll >= 2000) {
 			last_poll = now;
 			radio_poll();
@@ -252,6 +257,7 @@ static int cmd_serve(void)
 		}
 	}
 	ng_log("serve: shutting down");
+	comp_stop();
 	persist_flush();
 	hist_save(NG_HISTORY);
 	pol_save(g_d.policy_path);

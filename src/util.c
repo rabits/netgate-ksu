@@ -333,6 +333,9 @@ int run_sh_out(const char *cmd, char *out, size_t on)
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+#ifndef NG_SH
+#define NG_SH "/system/bin/sh" /* the unit tests run on a host */
+#endif
 /* spawn_sh: the same scrubbed child as run_sh_out, without waiting: the
  * caller drains *out_fd (O_NONBLOCK) from its loop and reaps the pid. */
 pid_t spawn_sh(const char *cmd, int *out_fd)
@@ -368,7 +371,7 @@ pid_t spawn_sh(const char *cmd, int *out_fd)
 			lim = 4096;
 		for (int fd = 3; fd < lim; fd++)
 			close(fd);
-		execl("/system/bin/sh", "sh", "-c", cmd, (char *)0);
+		execl(NG_SH, "sh", "-c", cmd, (char *)0);
 		_exit(127);
 	}
 	close(pfd[1]);

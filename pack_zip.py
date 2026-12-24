@@ -33,7 +33,8 @@ def main() -> int:
         print("run build.sh first", file=sys.stderr)
         return 1
     needed = ["module.prop", "customize.sh", "system.prop", "sepolicy.rule", "service.sh", "bin/netgated",
-              "bpf/netgate.bpf.o", "config/policy.json", "webroot/index.html"]
+              "bpf/netgate.bpf.o", "config/policy.json", "webroot/index.html",
+              "companion/netgate-companion.apk"]
     have = {str(f) for f in walk()}
     miss = [n for n in needed if n not in have]
     if miss:

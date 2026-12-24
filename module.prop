@@ -1,7 +1,7 @@
 id=netgate_ksu
 name=NetGate Firewall
-version=v3.0.2
-versionCode=5
+version=v3.1.0
+versionCode=6
 author=Rabit (@rabits)
 description=Airplane-persisted default-deny firewall for Magic V5: eBPF connect/egress policy + DNS gate + iptables net, netd-override overlay, monitor + WebUI. Loaded by BakaSU after GhostLock late-load.
 webuiIcon=webroot/icon.svg

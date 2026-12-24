@@ -4,6 +4,8 @@
   "default": "deny",
   "prompt_timeout_ms": 15000,
   "on_timeout_allow": false,
+  "notify": "all",
+  "status_card": true,
   "cache_ttl_floor": 120,
   "upstream_dns": ["223.5.5.5", "8.8.8.8"],
   "upstream_network": true,

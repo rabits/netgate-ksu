@@ -199,6 +199,8 @@ static void status_json(sbuf *o)
 	}
 	sb_puts(o, ",");
 	persist_json(o);
+	sb_puts(o, ",");
+	comp_json(o);
 	sb_puts(o, "}");
 }
 
@@ -258,6 +260,8 @@ static void answer_prompt(jval *j, sbuf *o)
 			applied = plane_retro(rid);
 		policy_changed(1);
 	}
+	if (!rid)
+		comp_forget(p->uid, p->host);
 	prompt_answer(id, allow, rid);
 	sb_printf(o, "{\"ok\":true,\"rule_id\":%u,\"applied\":%d}", rid, applied);
 }
@@ -460,6 +464,13 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			reply_err(o, "bad json");
 		else
 			answer_prompt(j, o);
+	} else if (!strcmp(method, "asks")) {
+		/* addresses the app on screen was refused and no rule covers */
+		comp_asks_json(o, j ? req_uid(j, NULL, 0) : NG_UID_NONE);
+	} else if (!strcmp(method, "asks.answer")) {
+		if (!j || comp_answer(req_uid(j, NULL, 0), jstr(j, "decision"),
+		                      jobj_get(j, "dests"), o) < 0)
+			reply_err(o, "need pkg, decision (allow|deny|later) and dests");
 	} else if (!strcmp(method, "learned")) {
 		uint32_t uid = j ? req_uid(j, NULL, 0) : NG_UID_NONE;
 		sb_puts(o, "{\"ok\":true,\"learned\":");
@@ -553,6 +564,14 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 				reply_err(o, "viz_capture must be auto|always|off");
 				goto out;
 			}
+			const char *nt = jstr(j, "notify");
+			if (nt && notify_parse(nt) < 0) {
+				reply_err(o, "notify must be off|ask|all");
+				goto out;
+			}
+			if (nt)
+				g_pol.notify = notify_parse(nt);
+			g_pol.status_card = jbool(j, "status_card", g_pol.status_card);
 			g_pol.viz_retention_s = vr;
 			g_pol.viz_capture = cap;
 			int un = jbool(j, "upstream_network", g_pol.upstream_network);
@@ -600,6 +619,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 		fw_rebuild(g_pol.mode_enforce);
 		mon_clear();
 		viz_clear();
+		comp_clear();
 		hist_clear(NG_UID_NONE);
 		if (!g_d.no_radio) {
 			radio_set("wifi", 0);

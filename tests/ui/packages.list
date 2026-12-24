@@ -7,3 +7,4 @@ com.example.chat 10122 0 /data/user/0/com.example.chat default:targetSdkVersion=
 com.example.notes 10123 0 /data/user/0/com.example.notes default:targetSdkVersion=34 3003 0 1 1 @null
 com.example.bank 10124 0 /data/user/0/com.example.bank default:targetSdkVersion=34 3003 0 1 1 @null
 com.example.camera 10125 0 /data/user/0/com.example.camera default:targetSdkVersion=34 3003 0 1 1 @null
+io.stateoftheart.netgate 10130 0 /data/user/0/io.stateoftheart.netgate default:targetSdkVersion=36 none 0 1 1 @null
