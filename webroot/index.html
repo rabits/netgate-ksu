@@ -125,16 +125,27 @@
 </section>
 
 <section id="tab-rules">
-  <div class="card">
-    <div class="row">
-      <div><b>Rules</b> <span id="ruleCounts" class="muted"></span></div>
-      <span>
-        <button id="btnAddRule" title="Create a rule for any app / host / IP with options">＋ New rule</button>
-        <button id="btnExport" class="sec" title="Copy the full policy as JSON (backup or share)">Export</button>
-        <button id="btnImport" class="sec" title="Replace the policy from JSON (Export format)">Import</button>
-      </span>
+  <div class="card rtools">
+    <div class="rhead">
+      <b class="grow" id="ruleCounts">Rules</b>
+      <button id="btnExport" class="sec" title="Copy the full policy as JSON (backup or share)">Export</button>
+      <button id="btnImport" class="sec" title="Replace the policy from JSON (Export format)">Import</button>
+      <button id="btnAddRule" title="Create a rule for any app / host / IP with options">＋ New</button>
     </div>
-    <div class="hint">Toggling a rule off keeps its statistics. “once” rules auto-disable after their hit budget; “window” rules expire at a set time.</div>
+    <input id="ruleSearch" type="search" placeholder="search by app, domain, address, note…" autocomplete="off" autocapitalize="off" spellcheck="false"
+      title="Matches the app's name and package, the destination, the port, the note and the rule number (r14). Several words must all match."/>
+    <div class="seg wide" id="ruleFlt">
+      <button data-f="all" class="on">All</button><button data-f="allow">Allow</button><button data-f="deny">Deny</button><button data-f="off" title="Rules that are switched off">Off</button>
+    </div>
+    <div class="rsort">
+      <label for="ruleSort" class="muted small">Sort by</label>
+      <select id="ruleSort">
+        <option value="app">App</option><option value="dest">Destination</option><option value="used">Last used</option>
+        <option value="hits">Hits</option><option value="new">Created</option>
+      </select>
+      <button id="ruleDir" class="sec" title="Reverse the order"></button>
+    </div>
+    <div class="hint">Tap a rule to edit or delete it. Switched off, it keeps its statistics.</div>
   </div>
   <div id="ruleList"></div>
 </section>
@@ -308,8 +319,8 @@
       <li>For an app you fully trust choose <b>Allow all</b>; <b>Block all</b> cuts it off
       completely, even existing connections. <b>Ask</b> holds each new domain as a prompt
       (Monitor tab).</li>
-      <li>The <b>Rules</b> tab lists everything with hit counters; disable a rule to test it,
-      and use <b>Export</b> as a backup before experiments.</li>
+      <li>The <b>Rules</b> tab lists everything with hit counters. Search it, or sort by “Last used”
+      or “Hits” to find rules nothing needs any more; switch a rule off to test it, and use <b>Export</b> as a backup before experiments.</li>
       <li><b>Monitor → Map</b> draws who sends and receives how much, through the DNS gate or the
       firewall, and where to. Pause it, drag the timeline strip to look back, tap any app or
       destination to see only its connections and lookups (tap it again, double-tap the map or
@@ -324,6 +335,11 @@
       subdomains, <code>=api.example.com</code> only that name. Allow rules open the addresses
       the DNS gate hands to that app (kept open at least “Keep allowed addresses open”, and
       refreshed on every lookup). Block rules make the lookup fail.</td></tr>
+      <tr><td><b>all-apps block</b></td><td>The “All apps — block a domain (DNS)” option
+      (stored as <code>*</code>) refuses a domain's lookup for <i>every</i> app at the gate,
+      overriding even Allow-all apps. It stops name resolution only — an app that connects by
+      raw IP, its own DoH/DoQ, or a cached address slips past; block those with an address
+      rule.</td></tr>
       <tr><td><b>address</b></td><td>Literal IP or network (<code>203.0.113.0/24</code>,
       <code>2001:db8::/48</code>), optional protocol/port — for apps that connect without DNS
       (push servers, NTP, LAN boxes). An exact address beats a network; among networks the

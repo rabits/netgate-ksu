@@ -18,6 +18,11 @@
  * address changes, every few seconds while the network has no servers yet
  * (DHCP still binding), and every 5 minutes otherwise (a renewed lease
  * can bring other servers).
+ *
+ * Until a new network's servers are known (netdns_pending) the gate holds
+ * lookups for a moment instead of sending them to the fallback: apps ask the
+ * instant a network is up, a public server answers "no such name" for a name
+ * of the local network, and netd keeps that answer while the network lasts.
  */
 #include "ng.h"
 #include <arpa/inet.h>
@@ -37,7 +42,8 @@
 #define PROBE_EVERY_MS   2000
 #define REFRESH_EVERY_MS 300000
 #define RETRY_MS         3000
-#define RETRIES          10       /* then fall back to the 5 min cadence */
+#define GIVE_UP_MS       30000    /* then fall back to the 5 min cadence */
+#define HURRY_MS         500      /* retry pace while lookups wait */
 #define DUMP_TIMEOUT_MS  8000
 #define DUMP_MAX         (256 * 1024)
 #define DUMP_CMD         "/system/bin/timeout 5 /system/bin/dumpsys dnsresolver"
@@ -46,7 +52,9 @@ static char net_dns[NG_MAX_UPSTREAM][64];
 static int net_n;
 static char cur_if[IF_NAMESIZE], cur_src[INET6_ADDRSTRLEN];
 static long long last_probe, last_dump, next_try;
-static int want, retries;
+static int want;
+static int settled;               /* gave up: this network has no servers */
+static long long try_since, hurry_at;
 static pid_t kid = -1;
 static int kfd = -1;
 static long long kid_start;
@@ -64,6 +72,11 @@ int ng_upstreams(const char (**list)[64])
 	}
 	*list = (const char (*)[64])g_pol.upstream;
 	return g_pol.n_upstream;
+}
+
+static int hurried(long long now)
+{
+	return now - hurry_at < 1000;
 }
 
 /* the effective list changed: the gate's sockets and their egress rows
@@ -90,7 +103,7 @@ static void set_net(char srv[][64], int n)
 		       n > 2 ? ", " : "", n > 2 ? net_dns[2] : "",
 		       n > 3 ? ", " : "", n > 3 ? net_dns[3] : "");
 	else
-		ng_log("netdns: no network servers, using upstream_dns");
+		ng_log("netdns: no network servers%s", settled ? ", using upstream_dns" : " yet");
 	apply();
 }
 
@@ -261,6 +274,18 @@ static void reap(void)
 	klen = 0;
 }
 
+/* Try again soon. After GIVE_UP_MS the network is taken to have no servers;
+ * until then those of the last good dump of this network stay in use. */
+static void dump_failed(long long now)
+{
+	next_try = now + (hurried(now) ? HURRY_MS : RETRY_MS);
+	if (now - try_since < GIVE_UP_MS)
+		return;
+	want = 0;
+	settled = 1;
+	set_net(NULL, 0);
+}
+
 static void dump_done(void)
 {
 	char srv[NG_MAX_UPSTREAM][64];
@@ -270,19 +295,12 @@ static void dump_done(void)
 	if (n > 0) {
 		err[0] = 0;
 		want = 0;
-		retries = 0;
 		set_net(srv, n);
 		return;
 	}
 	snprintf(err, sizeof err, n < 0 ? "%s: not in the resolver yet" :
 	         "%s: network has no DNS servers", cur_if);
-	set_net(srv, 0);
-	if (++retries < RETRIES) {
-		next_try = now_ms() + RETRY_MS;
-	} else {
-		want = 0;
-		retries = 0;
-	}
+	dump_failed(last_dump);
 }
 
 static void drain(long long now)
@@ -318,7 +336,8 @@ static void drain(long long now)
 		ng_log("netdns: dumpsys dnsresolver timed out");
 		snprintf(err, sizeof err, "dumpsys dnsresolver timed out");
 		reap();
-		next_try = now + RETRY_MS;
+		last_dump = now;
+		dump_failed(now);
 	}
 }
 
@@ -328,7 +347,8 @@ static void start_dump(long long now)
 	pid_t pid = spawn_sh(DUMP_CMD, &fd);
 	if (pid < 0) {
 		snprintf(err, sizeof err, "cannot run dumpsys: %s", strerror(errno));
-		next_try = now + RETRY_MS;
+		last_dump = now;
+		dump_failed(now);
 		return;
 	}
 	kid = pid;
@@ -341,9 +361,54 @@ static void start_dump(long long now)
 void netdns_kick(void)
 {
 	want = 1;
-	retries = 0;
+	settled = 0;
+	try_since = now_ms();
 	next_try = 0;
 	last_probe = 0;
+}
+
+/* which network is the default one now */
+static void look(long long now)
+{
+	char ifn[IF_NAMESIZE] = "", src[INET6_ADDRSTRLEN] = "";
+	last_probe = now;
+	if (probe(ifn, sizeof ifn, src, sizeof src) < 0) {
+		if (cur_if[0])
+			ng_log("netdns: no default network");
+		cur_if[0] = cur_src[0] = 0;
+		snprintf(err, sizeof err, "no default network");
+		if (kid > 0)
+			reap();
+		want = 0;
+		set_net(NULL, 0);
+	} else if (strcmp(ifn, cur_if) || strcmp(src, cur_src)) {
+		ng_log("netdns: default network %s (%s)", ifn, src);
+		snprintf(cur_if, sizeof cur_if, "%s", ifn);
+		snprintf(cur_src, sizeof cur_src, "%s", src);
+		if (kid > 0)
+			reap(); /* a dump begun on the old network */
+		want = 1;
+		settled = 0;
+		try_since = now;
+		next_try = 0;
+		set_net(NULL, 0); /* what it had are another network's */
+	}
+}
+
+/* Called by the gate per lookup. Without a known network it looks at once:
+ * a lookup is often the first sign that one came up. That look changes no
+ * upstream (there are no network servers to drop then). */
+int netdns_pending(void)
+{
+	long long now = now_ms();
+	if (!g_pol.upstream_network || net_n > 0)
+		return 0;
+	if (!cur_if[0])
+		look(now);
+	if (!cur_if[0] || settled)
+		return 0;
+	hurry_at = now;
+	return 1;
 }
 
 void netdns_tick(long long now)
@@ -362,29 +427,12 @@ void netdns_tick(long long now)
 		err[0] = 0;
 		return;
 	}
-	if (now - last_probe >= PROBE_EVERY_MS) {
-		char ifn[IF_NAMESIZE] = "", src[INET6_ADDRSTRLEN] = "";
-		last_probe = now;
-		if (probe(ifn, sizeof ifn, src, sizeof src) < 0) {
-			if (cur_if[0])
-				ng_log("netdns: no default network");
-			cur_if[0] = cur_src[0] = 0;
-			snprintf(err, sizeof err, "no default network");
-			if (kid > 0)
-				reap();
-			want = 0;
-			set_net(NULL, 0);
-		} else if (strcmp(ifn, cur_if) || strcmp(src, cur_src)) {
-			ng_log("netdns: default network %s (%s)", ifn, src);
-			snprintf(cur_if, sizeof cur_if, "%s", ifn);
-			snprintf(cur_src, sizeof cur_src, "%s", src);
-			want = 1;
-			retries = 0;
-			next_try = 0;
-		}
-	}
-	if (cur_if[0] && !want && now - last_dump >= REFRESH_EVERY_MS)
+	if (now - last_probe >= PROBE_EVERY_MS)
+		look(now);
+	if (cur_if[0] && !want && now - last_dump >= REFRESH_EVERY_MS) {
 		want = 1;
+		try_since = now;
+	}
 	if (want && cur_if[0] && kid < 0 && now >= next_try)
 		start_dump(now);
 }
@@ -419,5 +467,6 @@ void netdns_json(sbuf *o)
 void netdns_set_for_test(const char *iface, char srv[][64], int n)
 {
 	snprintf(cur_if, sizeof cur_if, "%s", iface ? iface : "");
+	settled = 0;
 	set_net(srv, n);
 }

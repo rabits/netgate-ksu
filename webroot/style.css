@@ -11,10 +11,10 @@ body {
 }
 header h1 { margin: 0; font-size: 1.3rem; }
 .sub { color: var(--muted); font-size: .8rem; margin: 2px 0 8px; }
-nav { display: flex; gap: 6px; margin: 10px 0 14px; }
+nav { display: flex; gap: 5px; margin: 10px 0 14px; }
 nav button {
   flex: 1; background: var(--card); color: var(--muted); border: 1px solid var(--line);
-  border-radius: 10px; padding: 9px 4px; font-size: .85rem;
+  border-radius: 10px; padding: 9px 2px; font-size: .85rem;
 }
 nav button.on { color: var(--text); border-color: var(--acc); background: #1c2942; }
 section { display: none; }
@@ -44,9 +44,9 @@ input, select {
 .muted { color: var(--muted); }
 .tip { font-size: .72rem; }
 .small { font-size: .72rem; }
-.mono { font-family: ui-monospace, monospace; }
+.mono { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
 pre { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; max-height: 240px; overflow: auto; }
-#globalBadges { display: flex; gap: 6px; margin-top: 4px; }
+#globalBadges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .badge {
   font-size: .68rem; padding: 2px 8px; border-radius: 999px;
   background: #0b1018; border: 1px solid var(--line); color: var(--muted);
@@ -134,6 +134,7 @@ table.hex td { padding: 1px 6px; white-space: pre; }
 .appicon.ph { display: inline-flex; align-items: center; justify-content: center; background: #101725; border: 1px solid var(--line); color: var(--muted); }
 .appicon.big { width: 48px; height: 48px; }
 .apphead { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+.apphead > div { min-width: 0; overflow-wrap: anywhere; }
 .seg.wide { display: flex; width: 100%; margin-top: 8px; }
 .seg.wide button { flex: 1; padding: 8px 2px; font-size: .72rem; }
 .dest { border-bottom: 1px solid var(--line); padding: 5px 0; }
@@ -225,3 +226,31 @@ input[type=checkbox] { width: auto; padding: 0; margin: 0 8px 0 0; vertical-alig
 .ask .mono { overflow-wrap: anywhere; }
 .asklist { max-height: 40vh; overflow-y: auto; overflow-wrap: anywhere; margin: 6px 0; }
 button:disabled { opacity: .45; }
+
+/* ---- Rules tab ---- */
+.rtools > * + * { margin-top: 10px; }
+.rhead, .rsort { display: flex; align-items: center; gap: 6px; }
+.rsort select { flex: 1; min-width: 0; }
+.rsort label, .rsort button { white-space: nowrap; }
+.rsort button { min-width: 7.5em; }
+.rgroup { padding: 4px 14px; }
+.rapp { display: flex; align-items: center; gap: 10px; padding: 8px 0; overflow-wrap: anywhere; }
+.rapp .badge, .rmeta .badge { flex: none; margin: 0; }
+.rrow { position: relative; display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.rgroup > .rrow:first-child { border-top: none; }
+.rdst { background: none; color: var(--text); padding: 0; border-radius: 0; text-align: left; font-size: .88rem; line-height: 1.35; }
+.rdst::after { content: ""; position: absolute; inset: 0; } /* the whole row opens the editor… */
+.rrow:active { background: #1c2942; }
+.rrow .applink, .switch { position: relative; z-index: 1; } /* …but the app's name and the switch */
+.rby { display: flex; align-items: center; gap: 6px; font-size: .8rem; margin-top: 3px; overflow-wrap: anywhere; }
+.appicon.tiny { width: 18px; height: 18px; border-radius: 5px; font-size: .7rem; }
+.rmeta { display: flex; align-items: baseline; gap: 6px; margin-top: 5px; color: var(--muted); font-size: .74rem; line-height: 1.4; overflow-wrap: anywhere; }
+.rrow.off .rdst { color: var(--muted); }
+.rmodes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; overflow-wrap: anywhere; }
+.rmodes .applink { font-weight: 400; }
+.rwhat { font-size: .95rem; font-weight: 600; margin-bottom: 4px; }
+.switch { flex: none; padding: 9px 0; margin: -9px 0; }
+.switch input { appearance: none; -webkit-appearance: none; display: block; position: relative; width: 44px; height: 26px; margin: 0; border-radius: 13px; background: #2a3544; border: 1px solid var(--line); transition: background .15s; }
+.switch input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--muted); transition: transform .15s; }
+.switch input:checked { background: var(--acc); border-color: var(--acc); }
+.switch input:checked::before { transform: translateX(18px); background: #fff; }

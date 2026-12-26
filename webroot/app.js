@@ -62,14 +62,16 @@ function ruleMsg(r, what) {
 }
 
 /* ---------- app labels (KernelSU WebUI API, feature-detected) ---------- */
-const labels = JSON.parse(localStorage.getItem('ng_labels') || '{}');
+/* Only real names are kept: the manager answers "not found" for an app it has
+ * not listed yet (just installed), so a missing one is asked for again. */
+const labels = Object.fromEntries(Object.entries(JSON.parse(localStorage.getItem('ng_labels') || '{}')).filter(e => e[1]));
 async function fetchLabels(pkgs) {
   if (HTTP || typeof ksu.getPackagesInfo !== 'function') return;
   const want = pkgs.filter(p => p && !p.startsWith('uid:') && p !== 'system' && !(p in labels));
   for (let i = 0; i < want.length; i += 80) {
     try {
       const info = JSON.parse(ksu.getPackagesInfo(JSON.stringify(want.slice(i, i + 80))));
-      for (const x of info || []) labels[x.packageName] = x.appLabel || '';
+      for (const x of info || []) if (x.appLabel) labels[x.packageName] = x.appLabel;
     } catch (e) { return; }
   }
   try { localStorage.setItem('ng_labels', JSON.stringify(labels)); } catch (e) {}
@@ -238,6 +240,7 @@ async function loadAppDetail() {
   const d = await ctl('app.get', { pkg });
   if (pkg !== curApp) return;
   if (!d.ok) { $('appDests').innerHTML = `<div class="err">${esc(d.error)}</div>`; return; }
+  if (d.pkg && d.pkg !== pkg) { curApp = d.pkg; return loadAppDetail(); } /* "uid:N" got its name */
   curAppData = d;
   if (!stStatus) await loadStatus(); /* opened straight from a notification */
   const name = pkg === 'system' ? 'System services (uid < 10000)' : pkg.startsWith('uid:') ? uidName(d.uid) : labelOf(pkg, d.label);
@@ -442,7 +445,7 @@ function renderAppRules() {
   const rows = [...(d.hosts || []).map(h => ({ kind: 'host', ...h })), ...(d.ips || []).map(r => ({ kind: 'ip', ...r }))];
   $('appRules').innerHTML = rows.map(r => {
     const life = r.expires_ms ? 'until ' + new Date(r.expires_ms).toLocaleTimeString() : r.once_hits ? `once ${r.hits || 0}/${r.once_hits}` : '';
-    return `<div class="row tight rule ${r.enabled === false ? 'dis' : ''}"><span class="grow"><span class="mono">${esc(r.kind === 'host' ? r.host : r.dest)}</span>
+    return `<div class="row tight rule ${r.enabled === false ? 'dis' : ''}"><span class="grow"><span class="mono">${brk(ruleDst(r))}</span>
       ${badge(r.action === 'allow' ? 'ok' : r.action === 'ask' ? 'warn' : 'err', r.action)}
       <span class="muted small">r${r.rule_id} · ${r.hits || 0} hits${life ? ' · ' + life : ''}</span></span>
       <span class="acts"><label class="sw" title="On / off (keeps statistics)"><input type="checkbox" ${r.enabled !== false ? 'checked' : ''} data-id="${r.rule_id}"/></label>
@@ -615,36 +618,146 @@ $('btnMonClear').onclick = () => { monSeen = []; renderMonitor(); };
 $('btnPromptRefresh').onclick = async () => { const p = await ctl('prompts'); renderPrompts(p.prompts || []); };
 
 /* ---------- rules tab ---------- */
+let ruleRows = [], ruleModes = [], ruleFilter = 'all';
+let ruleOrder = { by: 'app', rev: false };
+try { ruleOrder = { ...ruleOrder, ...JSON.parse(localStorage.getItem('ng_rulesort') || '{}') }; } catch (e) {}
+const ruleApp = pkg => pkg === '*' ? 'All apps' : !pkg ? 'Any app' : pkg === 'system' ? 'System services'
+  : pkg.startsWith('uid:') ? uidName(+pkg.slice(4)) : labelOf(pkg);
+const isOff = r => r.enabled === false;
+/* 2001:4860:4860:0000:0000:0000:0000:8888 -> 2001:4860:4860::8888 */
+function ip6Short(d) {
+  const [a, len] = d.split('/');
+  const g = a.split(':').map(x => x.replace(/^0+(?=.)/, '').toLowerCase());
+  if (g.length !== 8 || g.includes('')) return d;
+  let s = g.join(':');
+  const run = [...s.matchAll(/\b0(?::0)+\b/g)].sort((x, y) => y[0].length - x[0].length)[0];
+  if (run) s = s.slice(0, run.index).replace(/:$/, '') + '::' + s.slice(run.index + run[0].length).replace(/^:/, '');
+  return s + (len ? '/' + len : '');
+}
+const ruleDst = r => r.kind === 'host' ? r.host : ip6Short(r.dest);
+/* a long name wraps after a dot or colon, not inside a word */
+const brk = s => esc(s).replace(/[.:/]/g, '$&<wbr>');
+const cmpText = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+const cmpDst = (a, b) => cmpText(ruleDst(a).replace(/^=/, ''), ruleDst(b).replace(/^=/, '')) || a.rule_id - b.rule_id;
+const RULE_SORTS = {
+  app: { dir: ['A–Z', 'Z–A'], cmp: (a, b) => cmpText(ruleApp(a.pkg), ruleApp(b.pkg)) || cmpText(a.pkg, b.pkg) },
+  dest: { dir: ['A–Z', 'Z–A'], cmp: cmpDst },
+  used: { dir: ['latest first', 'oldest first'], cmp: (a, b) => (b.last_hit_ms || 0) - (a.last_hit_ms || 0) },
+  hits: { dir: ['most first', 'fewest first'], cmp: (a, b) => (b.hits || 0) - (a.hits || 0) },
+  new: { dir: ['newest first', 'oldest first'], cmp: (a, b) => b.rule_id - a.rule_id }, /* ids only grow */
+};
+if (!RULE_SORTS[ruleOrder.by]) ruleOrder.by = 'app';
+
 async function loadRules() {
   const dump = await ctl('rules');
-  if (dump.ok === false) return;
-  const rows = [];
-  (dump.apps || []).forEach(a => (a.hosts || []).forEach(h => rows.push({ kind: 'host', pkg: a.pkg, ...h })));
-  (dump.ip_rules || []).forEach(r => rows.push({ kind: 'ip', ...r }));
-  const modes = (dump.apps || []).filter(a => a.action);
-  $('ruleCounts').textContent = `— ${rows.filter(r => r.enabled !== false).length} active / ${rows.length} total · ${modes.length} app modes`;
-  $('ruleList').innerHTML = rows.map(r => {
-    const win = r.expires_ms ? `until ${new Date(r.expires_ms).toLocaleString()}` : r.once_hits ? `once ${r.hits || 0}/${r.once_hits}` : 'forever';
-    const pat = r.kind === 'host' ? r.host : r.dest;
-    const who = r.pkg ? labelOf(r.pkg) : r.uid !== undefined ? 'uid ' + r.uid : 'any app';
-    return `<div class="card rule ${r.enabled === false ? 'dis' : ''}">
-      <div class="row"><div><b class="mono">${esc(pat)}</b> <a class="applink muted" ${r.pkg ? `data-open="${esc(r.pkg)}"` : ''}>${esc(who)}</a>
-        ${r.desc ? `<div class="hint">“${esc(r.desc)}”</div>` : ''}</div>
-        <div>${badge(r.action === 'allow' ? 'ok' : r.action === 'deny' ? 'err' : 'warn', r.action)}</div></div>
-      <div class="row tight"><span class="muted small mono">r${r.rule_id} · hits ${r.hits || 0} · ${relTime(r.last_hit_ms || 0)} · ${win}${(r.proto || r.port) ? ` · p${r.proto || 0}/${r.port || 0}` : ''}</span>
-        <span><label class="sw"><input type="checkbox" ${r.enabled !== false ? 'checked' : ''} data-id="${r.rule_id}"/></label>
-        <button class="mini sec" data-edit="${esc(JSON.stringify(r))}">edit</button>
-        <button class="mini err" data-del="${r.rule_id}">del</button></span></div></div>`;
-  }).join('') || '<div class="card muted">no rules yet — create them from the Apps tab.</div>';
-  document.querySelectorAll('#ruleList input[type=checkbox]').forEach(c => c.onchange = async () => {
-    const r = await ctl('rules.set', { rule_id: +c.dataset.id, enabled: c.checked }); toast(ruleMsg(r, 'updated')); loadRules();
-  });
-  document.querySelectorAll('#ruleList [data-del]').forEach(b => b.onclick = async () => {
-    await ctl('rules.del', { rule_id: +b.dataset.del }); toast('rule deleted'); loadRules();
-  });
-  document.querySelectorAll('#ruleList [data-edit]').forEach(b => b.onclick = () => ruleForm(JSON.parse(b.dataset.edit)));
-  document.querySelectorAll('#ruleList [data-open]').forEach(b => b.onclick = () => openApp(b.dataset.open));
+  if (dump.ok === false) {
+    if (!ruleRows.length) $('ruleList').innerHTML = `<div class="card err">${esc(dump.error || 'daemon not reachable')}</div>`;
+    return;
+  }
+  const apps = dump.apps || [], mode = {};
+  apps.forEach(a => { if (a.action) mode[a.pkg] = a.action; });
+  ruleRows = [
+    ...apps.flatMap(a => (a.hosts || []).map(h => ({ kind: 'host', pkg: a.pkg, ...h }))),
+    ...(dump.ip_rules || []).map(r => ({ kind: 'ip', ...r, pkg: r.pkg || (r.uid !== undefined ? 'uid:' + r.uid : '') })),
+  ];
+  ruleRows.forEach(r => { r.mode = mode[r.pkg]; });
+  const having = new Set(ruleRows.map(r => r.pkg));
+  ruleModes = apps.filter(a => a.action && !having.has(a.pkg));
+  renderRules();
+  await fetchLabels([...having, ...ruleModes.map(a => a.pkg)]);
+  renderRules();
 }
+function rulePort(r) {
+  const proto = r.proto ? { 6: 'tcp', 17: 'udp' }[r.proto] || 'proto ' + r.proto : '';
+  return r.port ? 'port ' + r.port + (proto ? '/' + proto : '') : proto;
+}
+function ruleText(r) {
+  return [rulePort(r),
+          r.expires_ms ? 'until ' + new Date(r.expires_ms).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '',
+          r.once_hits ? `once ${r.hits || 0}/${r.once_hits}` : r.hits ? `${r.hits.toLocaleString()} hit${r.hits > 1 ? 's' : ''}` : '',
+          r.last_hit_ms ? relTime(r.last_hit_ms) : 'never used',
+          'r' + r.rule_id, r.desc ? `“${r.desc}”` : ''].filter(Boolean);
+}
+function ruleRow(r, app) {
+  return `<div class="rrow ${isOff(r) ? 'off' : ''}">
+    <div class="grow">
+      <button class="rdst mono" data-edit="${r.rule_id}" title="Edit or delete this rule">${brk(ruleDst(r))}</button>
+      ${app}
+      <div class="rmeta">${badge(r.action === 'allow' ? 'ok' : r.action === 'deny' ? 'err' : 'warn', esc(r.action))}${
+        isOff(r) ? badge('muted', 'off') : ''}<span>${ruleText(r).map(esc).join(' · ')}</span></div>
+    </div>
+    <label class="switch" title="On / off (keeps statistics)"><input type="checkbox" role="switch" aria-label="${esc(ruleDst(r))}" ${isOff(r) ? '' : 'checked'} data-id="${r.rule_id}"/></label></div>`;
+}
+const ruleOpen = pkg => pkg && pkg !== '*' ? `data-open="${esc(pkg)}"` : '';
+function renderRules() {
+  const terms = $('ruleSearch').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const hit = (...s) => { const t = s.join('\n').toLowerCase(); return terms.every(w => t.includes(w)); };
+  const found = ruleRows.filter(r => hit(ruleApp(r.pkg), r.pkg, r.host || r.dest, ruleDst(r), rulePort(r), 'r' + r.rule_id, r.desc || ''));
+  const kinds = { all: () => true, allow: r => !isOff(r) && r.action === 'allow', deny: r => !isOff(r) && r.action === 'deny', off: isOff };
+  document.querySelectorAll('#ruleFlt button').forEach(b => {
+    b.classList.toggle('on', b.dataset.f === ruleFilter);
+    b.textContent = `${b.dataset.f[0].toUpperCase()}${b.dataset.f.slice(1)} ${found.filter(kinds[b.dataset.f]).length}`;
+  });
+  const { cmp, dir } = RULE_SORTS[ruleOrder.by], sign = ruleOrder.rev ? -1 : 1;
+  $('ruleSort').value = ruleOrder.by;
+  $('ruleDir').textContent = dir[+ruleOrder.rev];
+  const rows = found.filter(kinds[ruleFilter]).sort((a, b) => sign * cmp(a, b) || cmpDst(a, b));
+  const total = ruleRows.length;
+  $('ruleCounts').textContent = rows.length < total ? `${rows.length} of ${total}` : `${total} rule${total === 1 ? '' : 's'}`;
+
+  let html;
+  if (ruleOrder.by === 'app') {
+    const groups = new Map();
+    rows.forEach(r => groups.set(r.pkg, [...(groups.get(r.pkg) || []), r]));
+    html = [...groups].map(([pkg, rs]) => {
+      const name = ruleApp(pkg), m = MODE_TXT[rs[0].mode];
+      const sub = pkg === '*' ? 'DNS block for every app' : !pkg ? 'address rules for every app' : name === pkg || pkg === 'system' || pkg.startsWith('uid:') ? '' : pkg;
+      return `<div class="card rgroup"><div class="rapp">${iconImg(pkg)}<div class="grow">
+        <a class="applink" ${ruleOpen(pkg)}>${brk(name)}</a>${sub ? `<div class="muted small">${brk(sub)}</div>` : ''}</div>${m ? badge(m[0], m[1], 'mode of the app') : ''}</div>
+        ${rs.map(r => ruleRow(r, '')).join('')}</div>`;
+    }).join('');
+  } else {
+    /* the same name on two apps (a debug build): say which is which */
+    const same = {};
+    new Set(ruleRows.map(r => r.pkg)).forEach(p => { same[ruleApp(p)] = (same[ruleApp(p)] || 0) + 1; });
+    html = rows.length ? `<div class="card rgroup">${rows.map(r => {
+      const name = ruleApp(r.pkg);
+      return ruleRow(r, `<div class="rby">${iconImg(r.pkg, 'tiny')}<a class="applink" ${ruleOpen(r.pkg)}>${brk(name)}${same[name] > 1 ? ` <span class="muted">${brk(r.pkg)}</span>` : ''}</a></div>`);
+    }).join('')}</div>` : '';
+  }
+  if (!rows.length)
+    html = total ? '<div class="card muted">no rule matches <button class="mini sec" id="ruleReset">show all</button></div>'
+                 : '<div class="card muted">no rules yet — create them from the Apps tab.</div>';
+  /* an app can be open or closed as a whole and have no rule to show above */
+  const modes = ruleModes.filter(a => hit(ruleApp(a.pkg), a.pkg) &&
+    (ruleFilter === 'all' || (ruleFilter === 'allow' ? a.action === 'allow' : ruleFilter === 'deny' && (a.action === 'deny' || a.action === 'kill'))));
+  if (modes.length)
+    html += `<div class="card"><b>Apps with a mode and no rules</b>${Object.keys(MODE_TXT).map(k => {
+      const as = modes.filter(a => a.action === k).sort((a, b) => cmpText(ruleApp(a.pkg), ruleApp(b.pkg)));
+      return as.length ? `<div class="rmodes">${badge(MODE_TXT[k][0], MODE_TXT[k][1])}${as.map(a => `<a class="chip applink" ${ruleOpen(a.pkg)} title="${esc(a.pkg)}">${brk(ruleApp(a.pkg))}</a>`).join('')}</div>` : '';
+    }).join('')}</div>`;
+  $('ruleList').innerHTML = html;
+}
+$('ruleSearch').oninput = renderRules;
+$('ruleFlt').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { ruleFilter = b.dataset.f; renderRules(); } };
+function setRuleOrder(by, rev) {
+  ruleOrder = { by, rev };
+  try { localStorage.setItem('ng_rulesort', JSON.stringify(ruleOrder)); } catch (e) {}
+  renderRules();
+}
+$('ruleSort').onchange = e => setRuleOrder(e.target.value, false);
+$('ruleDir').onclick = () => setRuleOrder(ruleOrder.by, !ruleOrder.rev);
+/* app names open the app through the document's own [data-open] handler */
+$('ruleList').onclick = e => {
+  if (e.target.id === 'ruleReset') { $('ruleSearch').value = ''; ruleFilter = 'all'; return renderRules(); }
+  const b = e.target.closest('[data-edit]');
+  if (b) ruleForm(ruleRows.find(r => r.rule_id === +b.dataset.edit));
+};
+$('ruleList').onchange = async e => {
+  if (!e.target.dataset.id) return;
+  const on = e.target.checked, r = await ctl('rules.set', { rule_id: +e.target.dataset.id, enabled: on });
+  toast(ruleMsg(r, on ? 'rule on' : 'rule off')); loadRules();
+};
 $('btnAddRule').onclick = () => ruleForm(null);
 $('btnExport').onclick = async () => {
   const r = await ctl('rules');
@@ -657,40 +770,74 @@ $('btnExport').onclick = async () => {
 $('btnImport').onclick = () => {
   modal(`<h3>Import policy (replaces current)</h3>
     <p class="muted small">Paste an Export-format JSON document. Existing rules are replaced.</p>
-    <textarea id="impTa" rows="12" placeholder='{"version":2,...}'></textarea>
+    <textarea id="impTa" rows="12" placeholder='{"version":3,...}'></textarea>
     <div class="row"><button id="impGo">Import &amp; apply</button><button class="sec" id="mClose2">Cancel</button></div>`);
   $('mClose2').onclick = closeModal;
   $('impGo').onclick = async () => {
     const r = await ctl('rules.import', $('impTa').value.replace(/\n/g, ' '));
-    toast(r.ok ? 'policy imported' : 'import failed: ' + (r.error || '?'));
+    toast(r.ok ? 'policy imported' + (r.left_out ? ` · ${r.left_out} rule${r.left_out > 1 ? 's' : ''} left out: they name only a uid, which may be another app's now` : '') : 'import failed: ' + (r.error || '?'));
     closeModal(); loadRules();
   };
 };
 
 /* rule editor: create (null) or edit (rule row) */
 async function ruleForm(existing) {
-  const pkgs = await ctl('packages');
-  const list = (pkgs.packages || []).slice().sort((a, b) => labelOf(a.pkg).localeCompare(labelOf(b.pkg)));
-  const opts = ['system', ...list.map(p => p.pkg)].map(p => `<option ${existing && existing.pkg === p ? 'selected' : ''} value="${esc(p)}">${esc(p === 'system' ? 'System services' : labelOf(p) + (labels[p] ? ' — ' + p : ''))}</option>`).join('');
-  const isHost = !existing || existing.kind === 'host';
+  let what;
+  if (existing) {
+    what = `<div class="mono rwhat">${brk(ruleDst(existing))}</div>
+    <div class="muted small">${brk(ruleApp(existing.pkg))}${existing.pkg && ruleApp(existing.pkg) !== existing.pkg ? ' · ' + brk(existing.pkg) : ''}</div>
+    <div class="muted small">${ruleText(existing).slice(0, existing.desc ? -1 : undefined).map(esc).join(' · ')}</div>`;
+  } else {
+    const pkgs = await ctl('packages');
+    const list = (pkgs.packages || []).slice().sort((a, b) => labelOf(a.pkg).localeCompare(labelOf(b.pkg)));
+    const opts = ['system', ...list.map(p => p.pkg)].map(p => `<option value="${esc(p)}">${esc(p === 'system' ? 'System services' : labelOf(p) + (labels[p] ? ' — ' + p : ''))}</option>`).join('');
+    what = `<label class="fld">App<select id="rfPkg"><option value="">(any app — address rules only)</option><option value="*">★ All apps — block a domain (DNS)</option>${opts}</select></label>
+    <label class="fld">Type<select id="rfKind"><option value="host">domain (via the DNS gate)</option><option value="ip">IP / CIDR</option></select><div class="hint" id="rfKindHint"></div></label>
+    <label class="fld">Destination<input id="rfDst" placeholder="example.com, =exact.example.com, 1.2.3.4"/></label>
+    <div class="grid2"><label class="fld">Proto (6 tcp, 17 udp)<input id="rfProto" placeholder="any"/></label>
+    <label class="fld">Port<input id="rfPort" placeholder="any"/></label></div>`;
+  }
   const t = existing ? (existing.expires_ms ? 'window' : (existing.once_hits ? 'once' : 'forever')) : 'forever';
-  modal(`<h3>${existing ? 'Edit' : 'New'} rule</h3>
-    <label class="fld">App<select id="rfPkg" ${existing ? 'disabled' : ''}><option value="">(any app — address rules only)</option>${opts}</select></label>
-    <label class="fld">Type<select id="rfKind" ${existing ? 'disabled' : ''}><option value="host" ${isHost ? 'selected' : ''}>domain (via the DNS gate)</option><option value="ip" ${!isHost ? 'selected' : ''}>IP / CIDR</option></select></label>
-    <label class="fld">Destination<input id="rfDst" ${existing ? 'disabled' : ''} placeholder="example.com, =exact.example.com, 1.2.3.4" value="${esc(existing ? (isHost ? existing.host : existing.dest) : '')}"/></label>
-    <label class="fld">Action<select id="rfAct">${['allow', 'deny', 'ask'].map(a => `<option ${existing && existing.action === a ? 'selected' : ''}>${a}</option>`).join('')}</select></label>
-    <div class="grid2"><label class="fld">Proto (6 tcp, 17 udp)<input id="rfProto" ${existing ? 'disabled' : ''} placeholder="any" value="${existing?.proto || ''}"/></label>
-    <label class="fld">Port<input id="rfPort" ${existing ? 'disabled' : ''} placeholder="any" value="${existing?.port || ''}"/></label></div>
+  modal(`<h3>${existing ? 'Edit' : 'New'} rule</h3>${what}
+    <label class="fld">Action<select id="rfAct" ${existing && existing.pkg === '*' ? 'disabled' : ''}>${['allow', 'deny', 'ask'].map(a => `<option ${existing && existing.action === a ? 'selected' : ''}>${a}</option>`).join('')}</select></label>
     <label class="fld">Lifetime<select id="rfT"><option value="forever" ${t === 'forever' ? 'selected' : ''}>forever</option><option value="once" ${t === 'once' ? 'selected' : ''}>hit budget</option><option value="window" ${t === 'window' ? 'selected' : ''}>for a time</option></select></label>
     <label class="fld" id="rfOnceBox">Allow N connection(s)<input id="rfOnce" type="number" min="1" value="${existing?.once_hits || 1}"/></label>
-    <label class="fld" id="rfWinBox">Valid for (minutes)<input id="rfMin" type="number" min="1" value="60"/></label>
+    <label class="fld" id="rfWinBox">Valid for (minutes)<input id="rfMin" type="number" min="1" value="${existing?.expires_ms > Date.now() ? Math.ceil((existing.expires_ms - Date.now()) / 60000) : 60}"/></label>
     <label class="fld">Description<input id="rfDesc" placeholder="why this rule exists" value="${esc(existing?.desc || '')}"/></label>
-    <div class="row"><button id="rfSave">Save</button><button class="sec" id="mClose3">Cancel</button></div>`);
+    <div class="hint err" id="rfErr" style="display:none"></div>
+    <div class="row"><button id="rfSave">Save</button>${existing ? '<button class="err" id="rfDel">Delete</button>' : ''}<button class="sec" id="mClose3">Cancel</button></div>`);
   const selT = $('rfT');
   const sync = () => { $('rfOnceBox').style.display = selT.value === 'once' ? '' : 'none'; $('rfWinBox').style.display = selT.value === 'window' ? '' : 'none'; };
   selT.onchange = sync; sync();
+  /* domain rules are per-app; "any app" can only match by address, so keep the
+   * Type select honest instead of letting Save fail with "host rule needs pkg" */
+  const selPkg = $('rfPkg'), selKind = $('rfKind'), selAct = $('rfAct');
+  const rfErr = msg => { const e = $('rfErr'); e.textContent = msg || ''; e.style.display = msg ? '' : 'none'; };
+  let forced = false;
+  const syncKind = () => {
+    const v = selPkg.value, global = v === '*', anyApp = v === '';
+    const hostOpt = selKind.querySelector('option[value="host"]'), ipOpt = selKind.querySelector('option[value="ip"]');
+    hostOpt.disabled = anyApp;   /* "any app" = address (IP/CIDR) only */
+    ipOpt.disabled = global;     /* "all apps DNS block" = domain only */
+    if (anyApp && selKind.value === 'host') { selKind.value = 'ip'; forced = true; }
+    else if (!anyApp && forced) { selKind.value = 'host'; forced = false; } /* an app was picked: back to the usual type */
+    if (global && selKind.value === 'ip') selKind.value = 'host';
+    if (global) { selAct.value = 'deny'; selAct.disabled = true; } else selAct.disabled = false;
+    $('rfKindHint').innerHTML = global
+      ? '<span class="warn"><b>Blocks the DNS lookup of this domain for every app</b> (it never resolves through the gate).</span> It does NOT stop an app that connects straight to an IP, uses its own DoH/DoQ, or a cached address — for those block the address with an IP / CIDR rule.'
+      : anyApp ? 'For “any app” only IP / CIDR rules exist. To block a domain for every app, choose “All apps — block a domain (DNS)”.'
+      : selKind.value === 'host' ? 'Matches the name and its subdomains; =name matches exactly.' : '';
+  };
+  if (!existing) { selPkg.onchange = syncKind; selKind.addEventListener('change', () => { forced = false; syncKind(); }); syncKind(); }
+  else $('rfDel').onclick = async e => {
+    if (!e.target.dataset.sure) { e.target.dataset.sure = 1; e.target.textContent = 'Really delete?'; return; }
+    const r = await ctl('rules.del', { rule_id: existing.rule_id });
+    if (!r.ok) return rfErr('Could not delete: ' + (r.error || 'unknown error'));
+    toast('rule deleted'); closeModal(); loadRules();
+  };
   $('mClose3').onclick = closeModal;
   $('rfSave').onclick = async () => {
+    rfErr('');
     const body = { action: $('rfAct').value };
     if ($('rfDesc').value) body.desc = $('rfDesc').value;
     const lt = selT.value;
@@ -700,14 +847,23 @@ async function ruleForm(existing) {
     if (existing) { body.rule_id = existing.rule_id; r = await ctl('rules.set', body); }
     else {
       const pkg = $('rfPkg').value, dst = $('rfDst').value.trim();
-      if (pkg) body.pkg = pkg;
-      if ($('rfProto').value) body.proto = +$('rfProto').value;
-      if ($('rfPort').value) body.port = +$('rfPort').value;
-      if ($('rfKind').value === 'host') body.host = dst; else body.dest = dst;
+      if (!dst) { rfErr('Enter a destination — a domain, or an IP / CIDR.'); return; }
+      if (pkg === '*') {           /* all-apps DNS blocklist: domain + deny */
+        body.pkg = '*'; body.action = 'deny'; body.host = dst;
+      } else {
+        if (!pkg && $('rfKind').value === 'host') {
+          rfErr('A domain rule needs an app. To block a domain for every app, choose “All apps — block a domain (DNS)”; “any app” here takes IP / CIDR rules.');
+          return;
+        }
+        if (pkg) body.pkg = pkg;
+        if ($('rfProto').value) body.proto = +$('rfProto').value;
+        if ($('rfPort').value) body.port = +$('rfPort').value;
+        if ($('rfKind').value === 'host') body.host = dst; else body.dest = dst;
+      }
       r = await ctl('rules.add', body);
     }
-    toast(ruleMsg(r, existing ? 'rule updated' : 'rule created'));
-    if (r.ok) { closeModal(); loadRules(); }
+    if (r.ok) { toast(ruleMsg(r, existing ? 'rule updated' : 'rule created')); closeModal(); loadRules(); }
+    else { rfErr('Could not save: ' + (r.error || 'unknown error')); toast('failed: ' + (r.error || '?')); }
   };
 }
 

@@ -11,6 +11,9 @@
  *             hands out for matching names (plane.c "learned" entries).
  *   ip_rule   literal destination (IP or CIDR) for a uid/pkg or anyone.
  * Rule ids are stable across restarts (stored in policy.json).
+ *
+ * Rules belong to packages, never to app uids: Android gives the uid of a
+ * removed app to the next one installed ("who owns a uid" below).
  */
 #include "ng.h"
 
@@ -20,6 +23,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 policy_t g_pol;
 
@@ -56,6 +60,20 @@ static enum rule_action s2act(const char *s)
 static struct { char pkg[128]; uint32_t uid; } pkgmap[NG_MAX_PKGS];
 static int n_pkgmap;
 static unsigned pkg_gen = 1; /* bumped per packages.list read (pol_app_uid cache) */
+static uint64_t pkg_sum;     /* changes when a package or its uid does */
+static struct stat pkg_seen; /* the file the map was read from */
+
+uint64_t pol_pkg_sum(void) { return pkg_sum; }
+
+/* the system replaces the file on every install, update and removal */
+int pol_pkgs_stale(void)
+{
+	struct stat st;
+	return stat(NG_PACKAGES_LIST, &st) == 0 &&
+	       (st.st_ino != pkg_seen.st_ino || st.st_size != pkg_seen.st_size ||
+	        st.st_mtim.tv_sec != pkg_seen.st_mtim.tv_sec ||
+	        st.st_mtim.tv_nsec != pkg_seen.st_mtim.tv_nsec);
+}
 
 uint32_t pol_uid_of(const char *pkg)
 {
@@ -116,6 +134,9 @@ int pol_rescan_pkgs(void)
 	char *buf;
 	size_t len;
 	int n = 0;
+	struct stat st; /* taken first: a file replaced meanwhile is read again */
+	memset(&st, 0, sizeof st);
+	stat(NG_PACKAGES_LIST, &st);
 	if (read_file(NG_PACKAGES_LIST, &buf, &len) < 0) {
 		ng_log("rescan: %s unreadable, keeping %d entries",
 		       NG_PACKAGES_LIST, n_pkgmap);
@@ -123,6 +144,8 @@ int pol_rescan_pkgs(void)
 	}
 	n_pkgmap = 0;
 	pkg_gen++; /* cached app uids are stale */
+	pkg_seen = st;
+	pkg_sum = 14695981039346656037ULL;
 	char *save = buf;
 	for (char *ln = strtok_r(buf, "\n", &save); ln;
 	     ln = strtok_r(NULL, "\n", &save)) {
@@ -134,6 +157,9 @@ int pol_rescan_pkgs(void)
 			continue;
 		snprintf(pkgmap[n_pkgmap].pkg, sizeof pkgmap[0].pkg, "%s", ln);
 		pkgmap[n_pkgmap].uid = (uint32_t)strtoul(sp + 1, NULL, 10);
+		for (const char *c = ln; *c; c++)
+			pkg_sum = (pkg_sum ^ (uint8_t)*c) * 1099511628211ULL;
+		pkg_sum = (pkg_sum ^ pkgmap[n_pkgmap].uid) * 1099511628211ULL;
 		n_pkgmap++;
 		n++;
 	}
@@ -150,7 +176,8 @@ uint32_t pol_app_uid(const app_rule *a)
 {
 	app_rule *m = (app_rule *)a; /* cache fields only */
 	if (m->uid_gen != pkg_gen) {
-		m->uid_cache = !strcmp(a->pkg, "system") ? NG_UID_NONE : pol_uid_of(a->pkg);
+		m->uid_cache = (!strcmp(a->pkg, "system") || !strcmp(a->pkg, "*"))
+		                       ? NG_UID_NONE : pol_uid_of(a->pkg);
 		m->uid_gen = pkg_gen;
 	}
 	return m->uid_cache;
@@ -234,6 +261,239 @@ enum rule_action pol_app_action(uint32_t uid, int *explicit_out)
 	return found ? best : g_pol.app_default;
 }
 
+/* ---------- who owns a uid ----------
+ * The kernel only knows uids, and Android gives the uid of a removed app to
+ * the next one it installs. Whatever is kept per uid (rules written as
+ * "uid:N", history, open questions) must not reach the new app, also when
+ * the change happened while the daemon was not running. So the last owner of
+ * every app uid is kept on disk (NG_OWNERS: "uid<TAB>package", one line per
+ * package), also after the app is gone. A uid whose packages are all others
+ * than before starts clean. */
+typedef struct { uint32_t uid; char pkg[128]; } owner_e;
+static owner_e *own;
+static int n_own;
+static int own_known;  /* there is a record to compare with */
+static int own_synced; /* compared: rules may be bound to today's owners */
+
+/* N of "uid:N" */
+static uint32_t raw_uid(const char *pkg)
+{
+	return !strncmp(pkg, "uid:", 4) && isdigit((unsigned char)pkg[4])
+	               ? (uint32_t)strtoul(pkg + 4, NULL, 10) : NG_UID_NONE;
+}
+
+static uint32_t raw_ip_uid(const ip_rule *r)
+{
+	return r->uid != NG_UID_NONE ? r->uid : raw_uid(r->pkg);
+}
+
+static void owners_load(void)
+{
+	char *buf;
+	size_t len;
+	if (own_known || read_file(NG_OWNERS, &buf, &len) < 0)
+		return;
+	int lines = 0;
+	for (const char *c = buf; *c; c++)
+		lines += *c == '\n';
+	own = calloc((size_t)lines + 1, sizeof *own);
+	char *save = buf;
+	for (char *ln = strtok_r(buf, "\n", &save); own && ln && n_own <= lines;
+	     ln = strtok_r(NULL, "\n", &save)) {
+		char *tab = strchr(ln, '\t');
+		if (!tab || !isdigit((unsigned char)ln[0]) || !tab[1] ||
+		    strlen(tab + 1) >= sizeof own[0].pkg)
+			continue;
+		own[n_own].uid = (uint32_t)strtoul(ln, NULL, 10);
+		snprintf(own[n_own++].pkg, sizeof own[0].pkg, "%s", tab + 1);
+	}
+	own_known = n_own > 0;
+	free(buf);
+}
+
+void pol_owners_save(void)
+{
+	sbuf o;
+	if (!own_synced)
+		return;
+	sb_init(&o);
+	for (int i = 0; i < n_own; i++)
+		sb_printf(&o, "%u\t%s\n", own[i].uid, own[i].pkg);
+	char *old = NULL;
+	size_t len = 0;
+	int same = read_file(NG_OWNERS, &old, &len) == 0 && len == o.len &&
+	           (!len || !memcmp(old, o.b, len));
+	free(old);
+	if (!same && write_file_atomic(NG_OWNERS, o.b ? o.b : "", o.len) < 0)
+		ng_log("owners: save failed: %s", strerror(errno));
+	sb_free(&o);
+}
+
+/* rules written for the uid itself; returns how many went */
+static int raw_drop(uint32_t app_id)
+{
+	int n = 0;
+	for (int i = g_pol.n_apps - 1; i >= 0; i--)
+		if (ng_same_app(raw_uid(g_pol.apps[i].pkg), app_id)) {
+			n += g_pol.apps[i].nhosts + g_pol.apps[i].has_def;
+			app_remove(i);
+		}
+	for (int i = g_pol.n_ipr - 1; i >= 0; i--)
+		if (ng_same_app(raw_ip_uid(&g_pol.ipr[i]), app_id)) {
+			g_pol.ipr[i] = g_pol.ipr[--g_pol.n_ipr];
+			n++;
+		}
+	return n;
+}
+
+/* two entries acted on one uid together: the stricter of two equal rules won */
+static void host_merge(app_rule *to, const host_rule *hr)
+{
+	host_rule *x = NULL;
+	for (int h = 0; h < to->nhosts && !x; h++)
+		if (!strcmp(to->hosts[h].pattern, hr->pattern) &&
+		    to->hosts[h].proto == hr->proto && to->hosts[h].port == hr->port)
+			x = &to->hosts[h];
+	if (x) {
+		if (x->enabled != hr->enabled ? hr->enabled
+		    : (x->action == ACT_ALLOW && hr->action != ACT_ALLOW))
+			*x = *hr;
+	} else if ((x = host_add(to))) {
+		*x = *hr;
+	} else {
+		ng_log("owners: %s: no room for rule r%u", to->pkg, hr->rule_id);
+	}
+}
+
+/* A policy written before rules were bound (version 2) is imported: whose
+ * "uid:N" was meant is unknown, and it may be another app's by now. Left out
+ * rather than given to the wrong one. */
+static int raw_leave_out(void)
+{
+	int n = 0;
+	for (int i = 0; i < n_pkgmap; i++)
+		if (pkgmap[i].uid >= NG_FIRST_APP_UID)
+			n += raw_drop(pkgmap[i].uid);
+	if (n)
+		ng_log("pol: %d rule(s) of an old policy name only a uid: left out", n);
+	return n;
+}
+
+/* "uid:N" rules of an installed app become rules of its package. Uids of
+ * other users and sandboxes have no line in packages.list: they stay, and go
+ * with the app (raw_drop). */
+static int raw_bind(void)
+{
+	int n = 0;
+	for (int i = g_pol.n_apps - 1; i >= 0; i--) {
+		app_rule *a = &g_pol.apps[i];
+		uint32_t uid = raw_uid(a->pkg);
+		const char *pkg = uid >= NG_FIRST_APP_UID && uid < NG_UID_SYS
+		                          ? pol_pkg_of_uid(uid) : NULL;
+		if (!pkg)
+			continue;
+		ng_log("owners: rules of uid %u now belong to %s", uid, pkg);
+		n++;
+		app_rule *to = pol_app_find(pkg);
+		if (!to) {
+			snprintf(a->pkg, sizeof a->pkg, "%s", pkg);
+			a->uid_gen = 0;
+			continue;
+		}
+		if (a->has_def && (!to->has_def || act_rank(a->def) > act_rank(to->def))) {
+			to->def = a->def;
+			to->has_def = 1;
+		}
+		if (!to->label[0])
+			snprintf(to->label, sizeof to->label, "%s", a->label);
+		for (int h = 0; h < a->nhosts; h++)
+			host_merge(to, &a->hosts[h]);
+		app_remove(i);
+	}
+	for (int i = 0; i < g_pol.n_ipr; i++) {
+		ip_rule *r = &g_pol.ipr[i];
+		uint32_t uid = raw_ip_uid(r);
+		const char *pkg = uid >= NG_FIRST_APP_UID && uid < NG_UID_SYS
+		                          ? pol_pkg_of_uid(uid) : NULL;
+		if (!pkg)
+			continue;
+		snprintf(r->pkg, sizeof r->pkg, "%s", pkg);
+		r->uid = NG_UID_NONE;
+		n++;
+	}
+	return n;
+}
+
+/* Compare the package list with the owners on record. Returns OWN_RULES if
+ * rules were bound or dropped, OWN_REUSED if a uid went to another app. The
+ * caller saves what changed first and the record last (pol_owners_save), so
+ * an interrupted change is found again. */
+int pol_owners_sync(void)
+{
+	int rc = 0, n = 0;
+	if (!n_pkgmap)
+		return 0; /* no list: nothing is known about any uid */
+	owners_load();
+	for (int i = 0; i < n_pkgmap; i++) {
+		uint32_t uid = pkgmap[i].uid;
+		if (uid < NG_FIRST_APP_UID || pol_pkg_of_uid(uid) != pkgmap[i].pkg)
+			continue; /* each uid once */
+		const char *old = NULL;
+		int same = 0;
+		for (int k = 0; k < n_own && !same; k++)
+			if (own[k].uid == uid) {
+				old = own[k].pkg;
+				same = pol_uid_of(old) == uid;
+			}
+		if (same || !own_known)
+			continue;
+		/* without an old owner: a rule for a uid nobody had */
+		int dropped = raw_drop(uid);
+		if (dropped)
+			rc |= OWN_RULES;
+		if (!old) {
+			if (dropped)
+				ng_log("owners: uid %u is now %s: %d rule(s) made for the bare uid dropped",
+				       uid, pkgmap[i].pkg, dropped);
+			continue;
+		}
+		rc |= OWN_REUSED;
+		hist_forget(uid);
+		mon_forget(uid);
+		comp_forget_app(uid);
+		ng_log("owners: uid %u went from %s to %s: %d rule(s) of the uid dropped, "
+		       "history cleared", uid, old, pkgmap[i].pkg, dropped);
+	}
+	owner_e *now = calloc((size_t)(n_pkgmap + n_own), sizeof *now);
+	if (now) {
+		for (int i = 0; i < n_pkgmap; i++)
+			if (pkgmap[i].uid >= NG_FIRST_APP_UID) {
+				now[n].uid = pkgmap[i].uid;
+				memcpy(now[n++].pkg, pkgmap[i].pkg, sizeof now[0].pkg);
+			}
+		for (int k = 0; k < n_own; k++)
+			if (!pol_pkg_of_uid(own[k].uid))
+				now[n++] = own[k];
+		free(own);
+		own = now;
+		n_own = n;
+		own_known = 1;
+	}
+	own_synced = 1;
+	if (raw_bind())
+		rc |= OWN_RULES;
+	return rc;
+}
+
+/* a request names an app by uid: the package it stands for, else as given */
+const char *pol_canon_pkg(const char *pkg)
+{
+	uint32_t uid = pkg ? raw_uid(pkg) : NG_UID_NONE;
+	const char *p = uid >= NG_FIRST_APP_UID && uid < NG_UID_SYS
+	                        ? pol_pkg_of_uid(uid) : NULL;
+	return p ? p : pkg;
+}
+
 /* ---------- matching ---------- */
 /* normalize a user-entered domain: lowercase, strip "*." and trailing
  * dots; "=" prefix (exact) is kept. Returns 0 if usable. */
@@ -282,9 +542,10 @@ int host_rule_match(const host_rule *hr, const char *name)
 	return 0;
 }
 
-/* Most specific enabled host rule for (uid, name): the uid's own rules
- * beat the "system" bucket, exact beats suffix, longer suffix beats
- * shorter, deny beats allow on a tie. */
+/* Most specific enabled host rule for (uid, name): the all-apps "*"
+ * blocklist (deny only) beats everything, then the uid's own rules beat
+ * the "system" bucket, exact beats suffix, longer suffix beats shorter,
+ * deny beats allow on a tie. */
 int pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
                   uint32_t *rule_id)
 {
@@ -293,23 +554,32 @@ int pol_match_dns(uint32_t uid, const char *qname, enum rule_action *act,
 	long long now = now_ms();
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];
-		int bucket;
-		if (!strcmp(a->pkg, "system")) {
+		long base;
+		int global = 0;
+		if (!strcmp(a->pkg, "*")) {
+			/* all-apps DNS blocklist: matches every uid and outranks
+			 * any per-uid or system rule, so a listed domain is denied
+			 * even for apps in Allow-all mode */
+			base = 2000000L;
+			global = 1;
+		} else if (!strcmp(a->pkg, "system")) {
 			if (uid >= NG_FIRST_APP_UID)
 				continue;
-			bucket = 1;
+			base = 0;
 		} else {
 			if (pol_app_uid(a) != uid)
 				continue;
-			bucket = 0;
+			base = 1000000L;
 		}
 		for (int h = 0; h < a->nhosts; h++) {
 			host_rule *hr = &a->hosts[h];
 			if (!hr->enabled || (hr->expires_ms && hr->expires_ms < now))
 				continue;
+			if (global && hr->action != ACT_DENY)
+				continue; /* the blocklist only denies */
 			if (!host_rule_match(hr, qname))
 				continue;
-			long score = (bucket ? 0 : 1000000L) +
+			long score = base +
 			             (hr->pattern[0] == '=' ? 500000L : 0) +
 			             (long)strlen(hr->pattern) * 2 +
 			             (hr->action != ACT_ALLOW ? 1 : 0);
@@ -515,6 +785,9 @@ static void host_from_json(host_rule *hr, jval *h)
 		snprintf(hr->desc, sizeof hr->desc, "%s", hd);
 }
 
+static int g_left_out; /* rules the last load could not place */
+int pol_left_out(void) { return g_left_out; }
+
 static int pol_load_buf(const char *buf, size_t len)
 {
 	jval *root = json_parse(buf, len);
@@ -523,6 +796,7 @@ static int pol_load_buf(const char *buf, size_t len)
 		ng_log("pol: parse error in policy");
 		return -1;
 	}
+	int version = (int)jnum(root, "version", 3);
 	const char *mode = jstr(root, "mode");
 	g_pol.mode_enforce = !mode || strcmp(mode, "monitor");
 	g_pol.app_default = s2act(jstr(root, "default"));
@@ -643,6 +917,13 @@ static int pol_load_buf(const char *buf, size_t len)
 	for (int i = 0; i < g_pol.n_ipr; i++)
 		if (!g_pol.ipr[i].rule_id)
 			g_pol.ipr[i].rule_id = g_pol.next_rule_id++;
+
+	g_left_out = 0;
+	if (own_synced) { /* else pol_owners_sync() does it, after its check */
+		if (version < 3)
+			g_left_out = raw_leave_out();
+		raw_bind();
+	}
 
 	ng_log("pol: loaded mode=%s default=%s apps=%d iprules=%d next_id=%u",
 	       g_pol.mode_enforce ? "enforce" : "monitor",
@@ -767,7 +1048,7 @@ void pol_dump_host_rule(sbuf *o, const host_rule *hr) { dump_host(o, hr); }
 
 void pol_json_dump(sbuf *o)
 {
-	sb_puts(o, "{\n  \"version\": 2,\n");
+	sb_puts(o, "{\n  \"version\": 3,\n");
 	sb_printf(o, "  \"mode\": \"%s\",\n  \"default\": \"%s\",\n",
 	          g_pol.mode_enforce ? "enforce" : "monitor",
 	          pol_act_name(g_pol.app_default));
@@ -868,6 +1149,19 @@ int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl,
 
 	if (pkg && !pkg[0])
 		pkg = NULL;
+	pkg = pol_canon_pkg(pkg);
+	if (pkg && !strcmp(pkg, "*")) {
+		/* "*" is the all-apps DNS blocklist: a domain (host), deny only */
+		if (!host || dest) {
+			snprintf(err, errl, "\"*\" blocks a domain for all apps: "
+			         "give a host, not an address or a mode");
+			goto out;
+		}
+		if (action && strcmp(action, "deny")) {
+			snprintf(err, errl, "the all-apps blocklist only denies");
+			goto out;
+		}
+	}
 	if (pkg && !host && !dest) {
 		app_rule *a = app_add(pkg);
 		if (!a) {
@@ -963,6 +1257,11 @@ int pol_add_rule_json(const char *json, size_t len, char *err, size_t errl,
 		tmp.uid = (u < 0 || u >= 4294967295.0) ? NG_UID_NONE : (uint32_t)u;
 		if (tmp.uid == NG_UID_ANY)
 			tmp.uid = NG_UID_NONE;
+		if (tmp.uid >= NG_FIRST_APP_UID && tmp.uid < NG_UID_SYS &&
+		    pol_pkg_of_uid(tmp.uid)) {
+			pkg = pol_pkg_of_uid(tmp.uid);
+			tmp.uid = NG_UID_NONE;
+		}
 		if (pkg)
 			snprintf(tmp.pkg, sizeof tmp.pkg, "%s", pkg);
 		tmp.proto = (uint8_t)jnum(r, "proto", 0);
@@ -1015,7 +1314,8 @@ int pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl)
 	jval *r = json_parse(json, len);
 	if (!r) { snprintf(err, errl, "bad json"); return -1; }
 	uint32_t id = (uint32_t)jnum(r, "rule_id", 0);
-	host_rule *hr = pol_find_host(id, NULL);
+	app_rule *owner = NULL;
+	host_rule *hr = pol_find_host(id, &owner);
 	ip_rule *ir = hr ? NULL : pol_find_ip(id);
 	if (!hr && !ir) {
 		json_free(r);
@@ -1051,9 +1351,14 @@ int pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl)
 	if ((en = jbool(r, "enabled", -1)) != -1)
 		*enabled = en;
 	if (as) {
-		if (hr)
+		if (hr) {
+			if (owner && !strcmp(owner->pkg, "*") && act != ACT_DENY) {
+				json_free(r);
+				snprintf(err, errl, "the all-apps blocklist only denies");
+				return -1;
+			}
 			hr->action = act;
-		else
+		} else
 			ir->action = act;
 	}
 	g_dirty = 1;
@@ -1116,7 +1421,7 @@ int pol_del_rule(const char *spec, char *err, size_t errl)
 	int rc = -1;
 	if (!strncmp(spec, "app:", 4)) {
 		/* the app's mode and all its host rules */
-		app_rule *a = pol_app_find(spec + 4);
+		app_rule *a = pol_app_find(pol_canon_pkg(spec + 4));
 		if (a) {
 			app_remove((int)(a - g_pol.apps));
 			rc = 0;

@@ -47,8 +47,10 @@
 #define UP_RETRY_MS   1500
 #define UP_TRIES      3
 #define PEND_UP_MS    8000
+#define HOLD_MS       4000     /* wait for a new network's servers (netdns.c);
+                                * netd itself asks again after 5 s */
 
-enum { PS_FREE = 0, PS_PROMPT, PS_UPSTREAM };
+enum { PS_FREE = 0, PS_PROMPT, PS_UPSTREAM, PS_HOLD };
 
 typedef struct {
 	char qname[192];
@@ -110,7 +112,7 @@ int dns_gate_gen(void) { return g_gen; }
 
 static struct {
 	unsigned long long queries, learn, open, app, refuse, ask, cache_hits,
-		upstream_sent, upstream_timeouts, unknown_uid, learned_rows;
+		upstream_sent, upstream_timeouts, unknown_uid, learned_rows, held;
 } st;
 
 const char *dns_last_error(void) { return g_err; }
@@ -145,8 +147,14 @@ int dns_decide(uint32_t uid, const char *qname, uint32_t *rule_id)
 	int explicit_mode = 0;
 
 	*rule_id = 0;
-	if (uid == NG_UID_NONE)
+	if (uid == NG_UID_NONE) {
+		/* unattributed query: still honour the all-apps DNS blocklist */
+		if (pol_match_dns(uid, qname, &act, &rid) && act == ACT_DENY) {
+			*rule_id = rid;
+			return NG_DNS_REFUSE;
+		}
 		return NG_DNS_OPEN;
+	}
 	enum rule_action mode = pol_app_action(uid, &explicit_mode);
 	if (mode == ACT_KILL)
 		return NG_DNS_REFUSE;
@@ -844,8 +852,9 @@ static void start_upstream(pend_e *p)
 	up_send(t);
 }
 
-/* serve from cache, or park for the upstream answer */
-static void resolve(pend_e *p)
+/* serve from cache, or park for the upstream answer; hold: a new network's
+ * servers may be waited for */
+static void resolve(pend_e *p, int hold)
 {
 	cache_e *c = cache_find(p->qname, p->qtype);
 	if (c) {
@@ -854,6 +863,12 @@ static void resolve(pend_e *p)
 		answer_client(p, c->raw, c->rawlen,
 		              (uint32_t)((now_ms() - c->stored_ms) / 1000));
 		pend_free(p);
+		return;
+	}
+	if (hold && netdns_pending()) {
+		st.held++;
+		p->state = PS_HOLD;
+		p->created_ms = now_ms();
 		return;
 	}
 	if (!g_nup) {
@@ -906,7 +921,12 @@ void dns_upstream_readable(int idx)
 		if (!t)
 			continue;
 		t->in_use = 0;
-		cache_store(qname, qtype, buf, (size_t)n);
+		/* "No such name" from the fallback while the network's own servers
+		 * are not known: they may have it. SERVFAIL makes the app ask again,
+		 * and no cache on the way keeps it. */
+		int unsure = (buf[3] & 0x0f) == 3 && netdns_pending();
+		if (!unsure)
+			cache_store(qname, qtype, buf, (size_t)n);
 		for (int i = 0; i < PEND_N; i++) {
 			pend_e *p = &pends[i];
 			if (p->state != PS_UPSTREAM || p->qtype != qtype ||
@@ -914,7 +934,10 @@ void dns_upstream_readable(int idx)
 				continue;
 			p->via = VIZ_VIA_UPSTREAM;
 			p->srv1 = idx + 1;
-			answer_client(p, buf, (size_t)n, 0);
+			if (unsure)
+				reply_rcode(p, 2);
+			else
+				answer_client(p, buf, (size_t)n, 0);
 			pend_free(p);
 		}
 	}
@@ -997,7 +1020,7 @@ static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid, int fd,
 	case NG_DNS_APP:   st.app++; break;
 	default:           st.open++; break;
 	}
-	resolve(p);
+	resolve(p, 1);
 }
 
 void dns_gate_handle_udp(int fd, int fam)
@@ -1081,7 +1104,7 @@ void dns_prompt_decided(uint32_t prompt_id, int allow, uint32_t rule_id)
 			rid = rule_id;
 		p->verdict = v;
 		p->rule_id = rid;
-		resolve(p);
+		resolve(p, 1);
 	}
 }
 
@@ -1123,6 +1146,8 @@ void dns_tick(void)
 			p->via = VIZ_VIA_POLICY;
 			reply_rcode(p, 5); /* prompt vanished */
 			pend_free(p);
+		} else if (p->state == PS_HOLD && (age > HOLD_MS || !netdns_pending())) {
+			resolve(p, 0);
 		}
 	}
 	prompts_expire(g_pol.prompt_timeout_ms, g_pol.on_timeout_allow);
@@ -1140,12 +1165,12 @@ void dns_stats_json(sbuf *o)
 	             "\"learn\":%llu,\"open\":%llu,\"app\":%llu,\"refuse\":%llu,"
 	             "\"ask\":%llu,\"cache_hits\":%llu,\"upstream_sent\":%llu,"
 	             "\"upstream_timeouts\":%llu,\"unknown_uid\":%llu,"
-	             "\"learned_rows\":%llu,\"pending\":%d,\"cached\":%d,"
+	             "\"learned_rows\":%llu,\"held\":%llu,\"pending\":%d,\"cached\":%d,"
 	             "\"error\":\"",
 	          g_fd4 >= 0 ? "true" : "false", g_nup, st.queries, st.learn,
 	          st.open, st.app, st.refuse, st.ask, st.cache_hits,
 	          st.upstream_sent, st.upstream_timeouts, st.unknown_uid,
-	          st.learned_rows, pend, cached);
+	          st.learned_rows, st.held, pend, cached);
 	sb_putsz(o, g_err);
 	sb_puts(o, "\"");
 	netdns_json(o);

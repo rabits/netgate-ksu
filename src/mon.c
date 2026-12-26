@@ -208,8 +208,8 @@ static void evt_json(sbuf *o, const mon_evt *m)
 
 static int evt_match(const mon_evt *m, long long since_ms, uint32_t uid_filter)
 {
-	return m->ts_ms > since_ms &&
-	       ng_uid_match(m->uid, uid_filter);
+	return m->ts_ms > since_ms && ng_uid_match(m->uid, uid_filter) &&
+	       (uid_filter == NG_UID_NONE || !m->former);
 }
 
 /* the newest `limit` matching events, emitted oldest -> newest */
@@ -398,6 +398,23 @@ void prompts_expire(int timeout_ms, int allow_on_timeout)
 			pp = &p->next;
 		}
 	}
+}
+
+/* The uid went to another app. The feed keeps what happened under the old
+ * name; the new app's page does not show it. */
+void mon_forget(uint32_t app_id)
+{
+	int w = 0;
+	for (int i = 0; i < NG_EVT_RING_CAP; i++)
+		if (ng_same_app(ring[i].uid, app_id))
+			ring[i].former = 1;
+	for (int i = 0; i < n_iphost; i++)
+		if (!ng_same_app(iphost[i].uid, app_id))
+			iphost[w++] = iphost[i];
+	n_iphost = w;
+	for (prompt *p = p_list; p; p = p->next)
+		if (ng_same_app(p->uid, app_id))
+			prompt_answer(p->id, 0, 0);
 }
 
 void mon_prompts_json(sbuf *o)

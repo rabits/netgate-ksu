@@ -16,6 +16,9 @@
  * every new resolution: the TTL alone (often 60 s) would cut long-lived
  * connections, because egress re-checks every packet.
  *
+ * The table outlives the daemon (NG_LEARNED): netd and the apps keep their
+ * answers over a restart and do not ask the gate again.
+ *
  * Retro-apply: a new allow rule immediately opens the IPs the gate has
  * already seen for matching names (answer cache + ip->host memory), so
  * "allow" works right away even though netd and the app cache the old
@@ -45,6 +48,7 @@ typedef struct {
 
 static learn_e *learn;
 static int n_learn, cap_learn;
+static int g_dirty;      /* rows not saved yet */
 
 /* ---- gap-free apply ----
  * pol_apply_bpf() rewrites rows in place (one map update replaces one
@@ -345,6 +349,39 @@ void pol_apply_bpf(void)
 		sweep_untouched(m);
 }
 
+/* the row of {uid, addr}, made if there is none */
+static learn_e *learn_slot(uint32_t uid, int fam, const void *addr)
+{
+	for (int i = 0; i < n_learn; i++)
+		if (learn[i].uid == uid && learn[i].fam == fam &&
+		    !memcmp(learn[i].addr, addr, fam == 4 ? 4 : 16))
+			return &learn[i];
+	if (n_learn == cap_learn) {
+		if (cap_learn >= NG_MAX_LEARN) {
+			/* full: evict the row closest to expiry */
+			int v = 0;
+			for (int i = 1; i < n_learn; i++)
+				if (learn[i].expires_ms < learn[v].expires_ms)
+					v = i;
+			del_row(learn[v].uid, learn[v].fam, learn[v].addr);
+			learn[v] = learn[--n_learn];
+		} else {
+			int nc = cap_learn ? cap_learn * 2 : 256;
+			learn_e *nl = realloc(learn, (size_t)nc * sizeof *nl);
+			if (!nl)
+				return NULL;
+			learn = nl;
+			cap_learn = nc;
+		}
+	}
+	learn_e *e = &learn[n_learn++];
+	memset(e, 0, sizeof *e);
+	e->uid = uid;
+	e->fam = (uint8_t)fam;
+	memcpy(e->addr, addr, fam == 4 ? 4 : 16);
+	return e;
+}
+
 /* record + install one learned row; returns 1 if a row was (re)installed */
 int plane_learn(uint32_t uid, int fam, const void *addr, uint32_t rule_id,
                 long long ttl_s, const char *host)
@@ -366,38 +403,9 @@ int plane_learn(uint32_t uid, int fam, const void *addr, uint32_t rule_id,
 		ttl_s = 30;
 	long long now = now_ms();
 
-	learn_e *e = NULL;
-	for (int i = 0; i < n_learn; i++)
-		if (learn[i].uid == uid && learn[i].fam == fam &&
-		    !memcmp(learn[i].addr, addr, fam == 4 ? 4 : 16)) {
-			e = &learn[i];
-			break;
-		}
-	if (!e) {
-		if (n_learn == cap_learn) {
-			if (cap_learn >= NG_MAX_LEARN) {
-				/* full: evict the row closest to expiry */
-				int v = 0;
-				for (int i = 1; i < n_learn; i++)
-					if (learn[i].expires_ms < learn[v].expires_ms)
-						v = i;
-				del_row(learn[v].uid, learn[v].fam, learn[v].addr);
-				learn[v] = learn[--n_learn];
-			} else {
-				int nc = cap_learn ? cap_learn * 2 : 256;
-				learn_e *nl = realloc(learn, (size_t)nc * sizeof *nl);
-				if (!nl)
-					return 0;
-				learn = nl;
-				cap_learn = nc;
-			}
-		}
-		e = &learn[n_learn++];
-		memset(e, 0, sizeof *e);
-		e->uid = uid;
-		e->fam = (uint8_t)fam;
-		memcpy(e->addr, addr, fam == 4 ? 4 : 16);
-	}
+	learn_e *e = learn_slot(uid, fam, addr);
+	if (!e)
+		return 0;
 	e->rule_id = rule_id;
 	e->proto = hr->proto;
 	e->port = hr->port;
@@ -406,6 +414,7 @@ int plane_learn(uint32_t uid, int fam, const void *addr, uint32_t rule_id,
 	e->seen_ms = now;
 	if (host)
 		snprintf(e->host, sizeof e->host, "%s", host);
+	g_dirty = 1;
 	if (learn_live(e, NULL) == 1) {
 		install_learn(e);
 		return 1;
@@ -429,6 +438,79 @@ void plane_sweep(void)
 		learn[w++] = *e;
 	}
 	n_learn = w;
+}
+
+/* ---- over a restart ---- */
+int plane_dirty(void) { return g_dirty; }
+
+void plane_save(const char *path)
+{
+	sbuf o;
+	sb_init(&o);
+	sb_puts(&o, "#netgate-learned v1\n");
+	for (int i = 0; i < n_learn; i++) {
+		const learn_e *e = &learn[i];
+		char ab[64];
+		if (!e->host[0])
+			continue;
+		if (e->fam == 4)
+			ip4str(*(const uint32_t *)e->addr, ab);
+		else
+			ip6str(e->addr, ab);
+		sb_printf(&o, "%u\t%s\t%lld\t%s\n", e->uid, ab, e->expires_ms, e->host);
+	}
+	if (write_file_atomic(path, o.b, o.len) < 0)
+		ng_log("plane: save failed: %s", strerror(errno));
+	else
+		g_dirty = 0;
+	sb_free(&o);
+}
+
+/* Rows keep the end of life they had. Which rule opens them is asked of the
+ * policy as it is now: it may have changed, and rule numbers are reused. */
+void plane_load(const char *path)
+{
+	char *buf;
+	size_t len;
+	int n = 0;
+	long long now = now_ms();
+	if (read_file(path, &buf, &len) < 0)
+		return;
+	char *save = buf;
+	for (char *ln = strtok_r(buf, "\n", &save); ln;
+	     ln = strtok_r(NULL, "\n", &save)) {
+		unsigned uid;
+		char ab[64], host[128];
+		long long exp;
+		uint8_t a[16];
+		uint32_t a4, rid;
+		enum rule_action act;
+		if (*ln == '#' || sscanf(ln, "%u\t%63s\t%lld\t%127s", &uid, ab, &exp, host) != 4 ||
+		    exp <= now)
+			continue;
+		int fam = !str2ip4(ab, &a4) ? 4 : !str2ip6(ab, a) ? 6 : 0;
+		if (fam == 4)
+			memcpy(a, &a4, 4);
+		if (!fam || !pol_match_dns(uid, host, &act, &rid) || act != ACT_ALLOW)
+			continue;
+		host_rule *hr = pol_find_host(rid, NULL);
+		learn_e *e = hr ? learn_slot(uid, fam, a) : NULL;
+		if (!e)
+			continue;
+		if (exp > now + 7 * 86400000LL)
+			exp = now + 7 * 86400000LL;
+		e->rule_id = rid;
+		e->proto = hr->proto;
+		e->port = hr->port;
+		e->expires_ms = exp;
+		e->seen_ms = now;
+		snprintf(e->host, sizeof e->host, "%s", host);
+		iphost_learn(uid, fam, a, host, exp - now); /* the monitor's names */
+		n++;
+	}
+	free(buf);
+	if (n)
+		ng_log("plane: %d opened address(es) kept over the restart", n);
 }
 
 /* ---- retro-apply ---- */

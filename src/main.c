@@ -82,6 +82,8 @@ static int cmd_serve(void)
 	if (pol_load(g_d.policy_path) < 0)
 		ng_log("serve: starting with empty policy (default deny, enforce)");
 	hist_load(NG_HISTORY);
+	owners_sync(); /* uids that changed hands while nothing was running */
+	plane_load(NG_LEARNED);
 	if (!g_d.no_radio)
 		radio_load_desired(g_d.desired_path);
 
@@ -145,7 +147,7 @@ static int cmd_serve(void)
 
 	int attach_ok = 1;
 	long long last_attach = 0, last_watchdog = 0, last_sweep = 0, last_save = 0,
-	          last_flush = 0, last_poll = 0, last_rescan = now_ms(),
+	          last_flush = 0, last_poll = 0, last_pkgs = 0, last_rescan = now_ms(),
 	          last_hist = now_ms();
 	ng_log("serve: netgated up (mode=%s, radio=%s)",
 	       g_pol.mode_enforce ? "enforce" : "monitor",
@@ -245,21 +247,27 @@ static int cmd_serve(void)
 			last_hist = now;
 			if (hist_dirty())
 				hist_save(NG_HISTORY);
+			if (plane_dirty())
+				plane_save(NG_LEARNED);
 		}
 		if (!g_d.no_radio && now - last_save >= 3600000) {
 			last_save = now; /* hourly checkpoint; transitions save too */
 			radio_save_desired(g_d.desired_path);
 		}
+		if (now - last_pkgs >= 1000) {
+			last_pkgs = now;
+			packages_sync(0);
+		}
 		if (now - last_rescan >= 300000) {
 			last_rescan = now;
-			pol_rescan_pkgs();
-			pol_apply_bpf();
+			pol_apply_bpf(); /* whatever else touched the maps */
 		}
 	}
 	ng_log("serve: shutting down");
 	comp_stop();
 	persist_flush();
 	hist_save(NG_HISTORY);
+	plane_save(NG_LEARNED);
 	pol_save(g_d.policy_path);
 	mon_flush_file(NG_MONITOR_LOG);
 	api_stop();

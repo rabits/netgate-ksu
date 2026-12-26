@@ -27,6 +27,8 @@
 #define NG_PIDFILE      NG_RUNDIR "/netgated.pid"
 #define NG_MONITOR_LOG  NG_RUNDIR "/monitor.jsonl"
 #define NG_HISTORY      NG_RUNDIR "/history.tsv"
+#define NG_LEARNED      NG_RUNDIR "/learned.tsv"
+#define NG_OWNERS       NG_RUNDIR "/owners.tsv"
 #define NG_DAEMON_LOG   NG_RUNDIR "/netgated.log"
 /* the companion app (companion/): package and provider authority */
 #define NG_COMPANION    "io.stateoftheart.netgate"
@@ -47,6 +49,15 @@ static inline int ng_uid_match(uint32_t uid, uint32_t filter)
 {
 	return filter == NG_UID_NONE || uid == filter ||
 	       (filter == NG_UID_SYS && uid < NG_FIRST_APP_UID);
+}
+
+/* uid belongs to the app with this app id (its uid for the first user):
+ * the app itself, its copy for another Android user, or its SDK sandbox */
+static inline int ng_same_app(uint32_t uid, uint32_t app_id)
+{
+	uint32_t a = uid % 100000;
+	return uid >= NG_FIRST_APP_UID && uid < NG_UID_SYS &&
+	       (a == app_id || (a >= 20000 && a < 30000 && a - 10000 == app_id));
 }
 
 #define NG_MAX_UPSTREAM 4
@@ -115,7 +126,8 @@ typedef struct {
 } host_rule;
 
 typedef struct {
-	char pkg[128];         /* package, "uid:<N>", or "system" (uid<10000) */
+	char pkg[128];         /* package, "system" (uid<10000), "*", or "uid:<N>"
+	                        * for a uid without a package */
 	char label[64];
 	enum rule_action def;  /* app mode when has_def */
 	int has_def;           /* 0 = follows the global default */
@@ -179,6 +191,12 @@ int  pol_parse_act(const char *s, enum rule_action *out);
 int  pol_load(const char *path);
 void pol_save(const char *path);
 int  pol_rescan_pkgs(void);
+int  pol_pkgs_stale(void);                 /* packages.list was replaced */
+uint64_t pol_pkg_sum(void);                /* differs when a package or uid does */
+enum { OWN_RULES = 1, OWN_REUSED = 2 };
+int  pol_owners_sync(void);                /* uids that went to another app */
+void pol_owners_save(void);
+const char *pol_canon_pkg(const char *pkg); /* "uid:N" -> its package */
 uint32_t pol_uid_of(const char *pkg);      /* NG_UID_NONE unknown */
 const char *pol_pkg_of_uid(uint32_t uid);  /* NULL unknown */
 void pol_name_of_uid(uint32_t uid, char *out, size_t n);
@@ -202,6 +220,7 @@ int  pol_add_rule_json(const char *json, size_t len, char *err, size_t errl,
 int  pol_del_rule(const char *id_spec, char *err, size_t errl);
 int  pol_patch_rule_json(const char *json, size_t len, char *err, size_t errl);
 int  pol_import_json(const char *buf, size_t len, char *err, size_t errl);
+int  pol_left_out(void);                   /* rules an old policy could not place */
 void pol_sweep(void);
 void pol_note_hits(uint32_t rule_id, uint32_t n);
 void pol_json_dump(sbuf *o);
@@ -220,6 +239,9 @@ int  plane_learn(uint32_t uid, int fam, const void *addr, uint32_t rule_id,
 int  plane_retro(uint32_t rule_id);       /* open already-known IPs */
 void plane_sweep(void);
 int  plane_count(void);
+int  plane_dirty(void);
+void plane_save(const char *path);
+void plane_load(const char *path);        /* rows a rule still opens */
 void plane_learned_json(sbuf *o, uint32_t uid_filter);
 void bp_harvest_hits(void);
 
@@ -302,6 +324,8 @@ void viz_set_gate_lookup(int (*fn)(uint64_t));
 int  ng_upstreams(const char (**list)[64]); /* effective gate upstreams */
 void netdns_tick(long long now);             /* route probe + async dumpsys */
 void netdns_kick(void);                      /* setting turned on: look now */
+int  netdns_pending(void);                   /* the network's servers are being
+                                                looked up; asking hurries it */
 void netdns_json(sbuf *o);                   /* fields inside "dns":{...} */
 int  netdns_parse(const char *dump, const char *iface, char out[][64], int max);
 void netdns_set_for_test(const char *iface, char srv[][64], int n);
@@ -328,6 +352,7 @@ typedef struct {
 	char host[192];          /* learned ip->host / DNS qname or "" */
 	char ipstr[46];
 	char pkg[128];
+	uint8_t former;          /* of the app that had this uid before */
 	uint8_t pay[76];         /* raw packet sample (DNS queries) */
 	uint16_t pay_len;
 } mon_evt;
@@ -342,6 +367,7 @@ void mon_stats_json(sbuf *o);
 void mon_agg_json(sbuf *o, long long since_ms);
 void mon_flush_file(const char *path);
 void mon_clear(void);
+void mon_forget(uint32_t app_id);
 const char *mon_reason_name(uint8_t r);
 
 /* ip -> host memory for enrichment and retro-apply (dns.c feeds) */
@@ -388,6 +414,7 @@ int  comp_installed(void);
  * host may be empty, then ip is the name */
 void comp_note(uint32_t uid, const char *host, const char *ip, int asked);
 void comp_forget(uint32_t uid, const char *host);
+void comp_forget_app(uint32_t app_id);
 void comp_traffic(unsigned long long *rx, unsigned long long *tx);
 void comp_asks_json(sbuf *o, uint32_t uid);
 int  comp_answer(uint32_t uid, const char *decision, jval *dests, sbuf *o);
@@ -403,6 +430,7 @@ void hist_load(const char *path);
 void hist_save(const char *path);
 int  hist_dirty(void);
 void hist_clear(uint32_t uid);           /* uid filter (ng_uid_match) */
+void hist_forget(uint32_t app_id);       /* its uid went to another app */
 void hist_apps_json(sbuf *o, const char *query);
 void hist_app_json(sbuf *o, uint32_t uid);
 int  hist_count(void);
@@ -484,6 +512,8 @@ typedef struct {
 extern daemon_state g_d;
 int  api_route(const char *method, const char *body, size_t blen, sbuf *out);
 void policy_changed(int rebuild_fw);     /* save + DD refresh after edits */
+int  owners_sync(void);                  /* pol_owners_sync() + save */
+void packages_sync(int force);           /* follow packages.list */
 
 /* ---------- main.c ---------- */
 extern volatile int g_stop;

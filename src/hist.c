@@ -184,6 +184,19 @@ void hist_clear(uint32_t uid)
 	g_dirty = 1;
 }
 
+void hist_forget(uint32_t app_id)
+{
+	int w = 0;
+	for (int i = 0; i < n_rows; i++)
+		if (!ng_same_app(rows[i].uid, app_id))
+			rows[w++] = rows[i];
+	if (w == n_rows)
+		return;
+	n_rows = w;
+	rehash();
+	g_dirty = 1;
+}
+
 /* ---- persistence: TSV, one row per line ---- */
 void hist_save(const char *path)
 {
@@ -411,7 +424,8 @@ void hist_apps_json(sbuf *o, const char *query)
 	/* policy entries for packages not installed (kept rules) */
 	for (int i = 0; i < g_pol.n_apps; i++) {
 		app_rule *a = &g_pol.apps[i];
-		if (!strcmp(a->pkg, "system") || !strncmp(a->pkg, "uid:", 4) ||
+		if (!strcmp(a->pkg, "system") || !strcmp(a->pkg, "*") ||
+		    !strncmp(a->pkg, "uid:", 4) ||
 		    pol_uid_of(a->pkg) != NG_UID_NONE || !ci_contains(a->pkg, query))
 			continue;
 		app_row(o, &first, a->pkg, NG_UID_NONE);

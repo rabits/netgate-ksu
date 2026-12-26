@@ -1348,6 +1348,47 @@ int main(int argc, char **argv)
 		r = query(10102, "api.example.com", 1, 3000);
 		CHECK(r.got && r.rcode == 0 && srv_queries == before + 1,
 		      "answered by the network's server (%d)", srv_queries - before);
+
+		/* a network just came up: its servers are not known yet */
+		{
+			netdns_set_for_test("", NULL, 0);
+			js = api("config.set", "{\"upstream_network\":false}", NULL);
+			free(js);
+			snprintf(body, sizeof body, "{\"upstream_dns\":[\"127.0.0.1:%u\"],"
+			         "\"upstream_network\":true}", srv_port);
+			js = api("config.set", body, NULL); /* the fallback answers this time */
+			free(js);
+			netdns_set_for_test("wlan0", NULL, 0);
+			before = srv_queries;
+			int c = cli_open(10102);
+			cli_send(c, "example.com", 1);
+			r = cli_wait(c, 600);
+			CHECK(!r.got && srv_queries == before, "held, the fallback is not asked (%d)",
+			      srv_queries - before);
+			js = api("status", NULL, NULL);
+			CHECK(strstr(js, "\"held\":1,\"pending\":1"), "status counts it");
+			free(js);
+			netdns_set_for_test("wlan0", srv, 1);
+			r = cli_wait(c, 1000);
+			CHECK(r.got && r.rcode == 0 && r.an == 1, "answered once the servers are known");
+			close(c);
+
+			netdns_set_for_test("wlan0", NULL, 0);
+			before = srv_queries;
+			long long t = now_ms();
+			r = query(10102, "ha.lan", 1, 8000);
+			t = now_ms() - t;
+			CHECK(srv_queries == before + 1 && t >= 3900 && t < 6000,
+			      "after a while the fallback is asked (%lld ms)", t);
+			CHECK(r.got && r.rcode == 2, "its \"no such name\" is not passed on (rcode %u)", r.rcode);
+			netdns_set_for_test("wlan0", srv, 1);
+			before = srv_queries;
+			r = query(10102, "ha.lan", 1, 3000);
+			CHECK(r.got && r.rcode == 3 && srv_queries == before + 1,
+			      "nor cached: the network's server decides (rcode %u)", r.rcode);
+			js = api("config.set", "{\"upstream_dns\":[\"127.0.0.1:9\"]}", NULL);
+			free(js);
+		}
 		char *ex = api("rules", NULL, NULL);
 		CHECK(strstr(ex, "\"upstream_network\": true") && strstr(ex, "\"upstream_dns\": [\"127.0.0.1:9\"]"),
 		      "saved with the policy, the list kept as the fallback");

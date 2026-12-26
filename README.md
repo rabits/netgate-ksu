@@ -102,6 +102,21 @@ addresses it opened. Disabling or deleting the rule revokes its rows, and
 the egress program cuts flows that were open. A more specific rule keeps its
 names (`=ads.example.com deny` stays closed under `example.com allow`).
 
+Opened addresses outlive a restart of the daemon (`learned.tsv`, with the
+end of life they had): netd and the apps keep their DNS answers and would not
+ask the gate again.
+
+**Rules belong to packages, not to uids.** Android gives the uid of a removed
+app to the next one it installs. netgated notices a changed `packages.list`
+within a second; rules follow their package to its uid and wait while it is
+not installed. A rule made for a bare uid ("uid:10267") is stored under the
+package that has it. The last owner of every app uid is kept in `owners.tsv`:
+when a uid turns up with another app, also after a time the daemon was off,
+what was kept for the uid itself (rules without a package, history, open
+questions) is dropped, and the log says so (`owners: uid ...`). A policy
+exported by a version before that (`"version": 2`) may carry `uid:N` rules;
+an import leaves those out and says how many.
+
 Policy edits rewrite the maps in place (`pol_apply_bpf()`): changed keys are
 overwritten one element at a time and only stale keys are deleted, so an
 edit never leaves an instant in which allowed apps lose their rows.
@@ -401,6 +416,7 @@ The device comes back boot-in-airplane, protected by default.
 | `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress, byte counting: cgroup/ingress |
 | `system/bin/netd` | patched netd (same-length `%s`→`%%s` nullify of its iptables jump so the DD anchor survives `iptablesRestore`; built by `tools/patch_netd.py`, verified byte-identical size) |
 | `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams, `upstream_network`) |
+| `/data/adb/netgate_ksu/` | what the daemon keeps: `policy.json`, `history.tsv`, `learned.tsv` (opened addresses), `owners.tsv` (which package has which uid), logs |
 | `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
 | `webroot/` | KernelSU WebUI (status, apps, rules, live monitor + network map `viz.js`, prompts, stats) |
 | `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
@@ -435,9 +451,16 @@ sent; the gate's own sockets route the same way) and reads that network's
 servers from `dumpsys dnsresolver`, in a child so the gate never waits. It
 looks again when the network or its address changes, every 3 s while a new
 network has no servers yet, and every 5 min. The `upstream_dns` list is
-used when the box is off and as the fallback while the network has none
-(airplane mode, still connecting). Status → `dns.source`, `dns.active`,
-`dns.net_iface` show what is in use.
+used when the box is off and as the fallback for a network without servers
+of its own. Status → `dns.source`, `dns.active`, `dns.net_iface` show what
+is in use.
+
+While the servers of a new network are being looked up (well under a second
+as a rule), lookups are held, 4 s at most (`dns.held` counts them). The
+fallback must not answer them: apps ask the moment a network is up, a public
+server says "no such name" for a name of the local network (`ha.lan`), and
+netd keeps that answer until the network is left. A "no such name" from the
+fallback in that time is passed on as a server failure, which nobody caches.
 
 Changing `upstream_dns` (Settings, `rules.import`, `reload`, factory reset)
 reopens only the upstream sockets — the gate keeps listening, lookups in
@@ -453,7 +476,7 @@ On start the daemon detaches stale sets the same way after attaching its own.
 
 | Suite | Runs on | Command |
 |---|---|---|
-| unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, companion app protocol (who is asked, what an answer covers), API replies (validated as JSON), ASan+UBSan |
+| unit | build host | `tests/unit/run.sh` — BPF policy logic on emulated maps (incl. LPM), DNS gate with a fake upstream, policy plane, companion app protocol (who is asked, what an answer covers), uids that change hands and what outlives a restart, API replies (validated as JSON), ASan+UBSan |
 | WebUI | build host | `python3 tests/ui/preview.py check` — real `app.js` against a seeded backend (`tests/ui/uiserve.c`) in headless Chromium; screenshots in `tests/ui/out`. `serve` instead of `check` for a browsable preview |
 | device | phone + ESP32 probe | `python3 tests/device/run_tests.py [--stage manual\|installed]` |
 | performance | phone | `tests/device/ngbench.c` (build it with the NDK like `netgated`; usage at the top of the file) — see [Performance](#performance) |
@@ -490,6 +513,24 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 ```
 
 ## Release notes
+
+**Unreleased**
+* Fix: rules made for an app right after its installation were kept for its
+  uid and passed to whichever app got that uid later, with the history. See
+  "Rules belong to packages"; existing `uid:N` rules are moved to the package
+  that has the uid at the first start.
+* Fix: names of the local network could stay "unknown host" until the network
+  was left, when an app asked for them while the network was coming up.
+* Fix: after a restart of the daemon (every boot) allowed apps were refused
+  until they looked their servers up again.
+* Rules tab redesigned: one card per app, search, a filter for allow / deny /
+  off, sorting by app, destination, last use, hits or creation. Tap a rule to
+  edit it; delete is in the editor and asks first. Apps that have only a mode
+  are listed below the rules.
+* Fix: long package names and addresses ran out of their cards (Rules, the
+  app page, the tab bar); IPv6 addresses are shown with their zeros folded.
+* Fix: an app opened in the WebUI soon after its installation stayed listed
+  by its package name for good.
 
 **3.0.0**
 * Network map records only while it is open by default (`viz_capture`:

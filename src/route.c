@@ -26,6 +26,33 @@ void policy_changed(int rebuild_fw)
 		fw_rebuild(g_pol.mode_enforce);
 }
 
+/* The record of who owns a uid is written after what follows from it. */
+int owners_sync(void)
+{
+	int rc = pol_owners_sync();
+	if (rc & OWN_RULES)
+		pol_save(g_d.policy_path);
+	if (rc & OWN_REUSED)
+		hist_save(NG_HISTORY);
+	pol_owners_save();
+	return rc;
+}
+
+/* Apps come and go: rules follow their package to its uid, and a uid that
+ * went to another app starts clean. One stat() when nothing changed. */
+void packages_sync(int force)
+{
+	uint64_t was = pol_pkg_sum();
+	if (!force && !pol_pkgs_stale())
+		return;
+	pol_rescan_pkgs();
+	int rc = owners_sync();
+	if (force || rc || pol_pkg_sum() != was) {
+		pol_apply_bpf();
+		fw_rebuild(g_pol.mode_enforce);
+	}
+}
+
 static jval *body_json(const char *body)
 {
 	while (*body == ' ' || *body == '\n')
@@ -57,6 +84,7 @@ static uint32_t req_uid(jval *j, char *pkg_out, size_t pn)
 	const char *pkg = jstr(j, "pkg");
 	double u = jnum(j, "uid", -1);
 	uint32_t uid = NG_UID_NONE;
+	pkg = pol_canon_pkg(pkg);
 	if (pkg && pkg[0]) {
 		uid = !strcmp(pkg, "system") ? NG_UID_SYS : pol_uid_of(pkg);
 		if (pkg_out)
@@ -360,6 +388,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 	jval *j = body_json(body);
 	int rc = 0;
 
+	packages_sync(0); /* a rule must meet the app that has the uid now */
 	if (!strcmp(method, "status")) {
 		status_json(o);
 	} else if (!strcmp(method, "rules")) {
@@ -431,7 +460,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			dns_upstream_sync();
 			pol_apply_bpf();
 			policy_changed(1);
-			sb_puts(o, "{\"ok\":true}");
+			sb_printf(o, "{\"ok\":true,\"left_out\":%d}", pol_left_out());
 		}
 	} else if (!strcmp(method, "monitor")) {
 		long long since = j ? (long long)jnum(j, "since", 0) : kv_num(body, "since", 0);
@@ -597,10 +626,8 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 			sb_puts(o, "{\"ok\":true}");
 		}
 	} else if (!strcmp(method, "rescan")) {
-		int n = pol_rescan_pkgs();
-		pol_apply_bpf();
-		fw_rebuild(g_pol.mode_enforce);
-		sb_printf(o, "{\"ok\":true,\"packages\":%d}", n);
+		packages_sync(1);
+		sb_printf(o, "{\"ok\":true,\"packages\":%d}", pol_pkg_count());
 	} else if (!strcmp(method, "flags")) {
 		flags_json(o);
 	} else if (!strcmp(method, "flags.set")) {
@@ -642,6 +669,7 @@ int api_route(const char *method, const char *body, size_t blen, sbuf *o)
 	} else if (!strcmp(method, "save")) {
 		pol_save(g_d.policy_path);
 		hist_save(NG_HISTORY);
+		plane_save(NG_LEARNED);
 		if (!g_d.no_radio)
 			radio_save_desired(g_d.desired_path);
 		sb_puts(o, "{\"ok\":true}");

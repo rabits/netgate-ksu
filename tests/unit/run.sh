@@ -16,7 +16,8 @@ SRC_CORE="$ROOT/src/pol.c $ROOT/src/plane.c $ROOT/src/dns.c $ROOT/src/mon.c \
 
 # the programs share nothing: built and run side by side, printed in turn
 COMP=$OUT/comp
-mkdir -p "$COMP"
+OWN=$OUT/owner
+mkdir -p "$COMP" "$OWN"
 pids=()
 bg() { local n=$1; shift; { "$@"; } >"$OUT/$n.txt" 2>&1 & pids+=("$n:$!"); }
 wait_all() {
@@ -37,6 +38,9 @@ bg build_comp $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
   -DNG_SH='"/bin/sh"' -DNG_CONTENT="\"$COMP/content\"" -DNG_WEBUI_CMD="\"echo opened >> $COMP/webui.log\"" \
   -DNG_ANSWERS="\"$COMP/answers\"" -DNG_PROC="\"$COMP/proc\"" -DNG_TOPAPP="\"$COMP/top-app\"" \
   test_comp.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_comp"
+bg build_owner $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
+  -DNG_RUNDIR="\"$OWN\"" -DNG_PACKAGES_LIST="\"$OWN/packages.list\"" \
+  test_owner.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_owner"
 bg build_bpf $CC $CFLAGS -I"$ROOT/bpf" test_bpf.c -o "$OUT/test_bpf"
 bg build_attach $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" test_attach.c -o "$OUT/test_attach"
 wait_all || { echo "UNIT TESTS FAILED (build)"; exit 1; }
@@ -45,6 +49,7 @@ rc=0
 bg test_bpf "$OUT/test_bpf"
 bg test_attach "$OUT/test_attach"
 bg test_comp "$OUT/test_comp" "$COMP"
+bg test_owner "$OUT/test_owner" "$OWN"
 bg test_core "$OUT/test_core" "$OUT"
 wait_all || rc=1
 

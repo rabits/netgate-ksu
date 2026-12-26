@@ -755,6 +755,16 @@ void comp_clear(void)
 		G[i].n = G[i].over = G[i].dirty = 0; /* the tick cancels what is shown */
 }
 
+/* the uid went to another app: its questions were the old one's */
+void comp_forget_app(uint32_t app_id)
+{
+	for (int i = 0; i < G_MAX; i++)
+		if (ng_same_app(G[i].uid, app_id)) {
+			G[i].n = G[i].over = G[i].dirty = 0;
+			pol_name_of_uid(G[i].uid, G[i].pkg, sizeof G[i].pkg);
+		}
+}
+
 /* the WebUI answered a held lookup without a rule ("Not now") */
 void comp_forget(uint32_t uid, const char *host)
 {
