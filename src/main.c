@@ -86,6 +86,8 @@ static int cmd_serve(void)
 	plane_load(NG_LEARNED);
 	if (!g_d.no_radio)
 		radio_load_desired(g_d.desired_path);
+	if (g_d.boot_early)
+		radio_monitor_only();
 
 	pol_apply_bpf(); /* maps hold the policy before any hook runs */
 	if (bp_attach_all("/sys/fs/cgroup") < 0) {
@@ -149,9 +151,10 @@ static int cmd_serve(void)
 	long long last_attach = 0, last_watchdog = 0, last_sweep = 0, last_save = 0,
 	          last_flush = 0, last_poll = 0, last_pkgs = 0, last_rescan = now_ms(),
 	          last_hist = now_ms();
-	ng_log("serve: netgated up (mode=%s, radio=%s)",
+	ng_log("serve: netgated up (mode=%s, radio=%s, boot=%s, root=%s)",
 	       g_pol.mode_enforce ? "enforce" : "monitor",
-	       g_d.no_radio ? "off" : "on");
+	       g_d.no_radio ? "off" : g_d.boot_early ? "monitor" : "on",
+	       g_d.boot_early ? "early" : "late", g_d.root[0] ? g_d.root : "?");
 
 	struct epoll_event evs[32];
 	while (!g_stop) {
@@ -281,22 +284,15 @@ static int cmd_mapdump(void)
 {
 	static const char *ms[] = { "flags", "pol4", "pol6", "uid_action", "exempt",
 	                            "dns_port", "recent", "stats", "rhits", "hcount" };
-	uint64_t w = 0;
 	uint32_t z = 0;
-	int rc = bp_get("eq_wpos", &z, &w);
-	printf("eq_wpos rc=%d w=%llu\n", rc, (unsigned long long)w);
-	/* per-CPU array: one u64 per possible CPU ("0-7" -> 8) */
-	int ncpu = 1;
-	char *pb;
-	size_t pl;
-	if (read_file("/sys/devices/system/cpu/possible", &pb, &pl) == 0) {
-		char *dash = strchr(pb, '-');
-		ncpu = dash ? atoi(dash + 1) + 1 : 1;
-		free(pb);
-	}
-	if (ncpu < 1 || ncpu > 1024)
-		ncpu = 1024;
+	/* per-CPU arrays: one u64 per possible CPU */
+	int ncpu = ng_possible_cpus();
 	uint64_t *cv = calloc((size_t)ncpu, sizeof *cv);
+	int rc = cv ? bp_get("eq_wpos", &z, cv) : -1;
+	printf("eq_wpos rc=%d", rc);
+	for (int c = 0; rc == 0 && c < ncpu && c < NG_EQ_CPUS; c++)
+		printf(" cpu%d=%llu", c, (unsigned long long)cv[c]);
+	printf("\n");
 	for (uint32_t ci = 0; cv && ci < 4; ci++) {
 		if (bp_get("hcount", &ci, cv) != 0)
 			continue;
@@ -490,6 +486,23 @@ int main(int argc, char **argv)
 		sb_free(&o);
 		return persist_pending() ? 1 : 0;
 	}
+	if (argc >= 3 && !strcmp(argv[1], "netd-patch")) {
+		/* netd-patch <netd> <overlay>: write the overlay of this netd
+		 * netd-patch --check <netd>:  only say what the binary is
+		 * exit 0 = overlay made / known netd, 1 = netd not recognized
+		 * (no overlay), 2 = error. One line on stdout says why. */
+		int chk = !strcmp(argv[2], "--check");
+		const char *in = chk ? (argc >= 4 ? argv[3] : NULL) : argv[2];
+		const char *out = chk ? NULL : (argc >= 4 ? argv[3] : NULL);
+		if (!in || (!chk && !out)) {
+			fprintf(stderr, "usage: netgated netd-patch [--check] <netd> [<overlay>]\n");
+			return 2;
+		}
+		char msg[256];
+		int rc = ng_netd_patch(in, out, msg, sizeof msg);
+		printf("%s\n", msg);
+		return rc;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "detach")) {
 		/* a live daemon would put hooks and chains right back */
 		if (stop_daemon(NG_PIDFILE, "netgated", 5000) < 0)
@@ -507,12 +520,18 @@ int main(int argc, char **argv)
 			else if (!strcmp(argv[i], "--policy") && i + 1 < argc) g_d.policy_path = argv[++i];
 			else if (!strcmp(argv[i], "--desired") && i + 1 < argc) g_d.desired_path = argv[++i];
 			else if (!strcmp(argv[i], "--no-radio")) g_d.no_radio = 1;
+			else if (!strcmp(argv[i], "--boot") && i + 1 < argc)
+				g_d.boot_early = !strcmp(argv[++i], "early");
+			else if (!strcmp(argv[i], "--root") && i + 1 < argc)
+				snprintf(g_d.root, sizeof g_d.root, "%s", argv[++i]);
 		}
 		return cmd_serve();
 	}
 	fprintf(stderr,
 	        "usage:\n"
 	        "  netgated serve [--bpf o] [--bpf2 o] [--policy j] [--desired j] [--no-radio]\n"
+	        "                 [--boot early|late] [--root magisk|ksu]\n"
+	        "  netgated netd-patch [--check] <netd> [<overlay>]\n"
 	        "  netgated ctl <method> [json]\n"
 	        "  netgated detach | mapdump | version\n"
 	        "  netgated verify [--bpf o] [--bpf2 o]   (verifier check, no attach)\n"

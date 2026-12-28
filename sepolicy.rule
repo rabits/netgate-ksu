@@ -1,3 +1,4 @@
+# Written by customize.sh for the root manager in use (ksu or magisk domain).
 # The DD chain matches packets with our pinned BPF programs (-m bpf). Every
 # iptables-restore by netd replaces the whole filter table, and the kernel
 # re-checks all its rules with netd's credentials. Without this netd gets EPERM,

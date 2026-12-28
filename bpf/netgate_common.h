@@ -32,6 +32,7 @@ NG_HELPER(void *, map_lookup_ptr, (void *, const void *), 1);
 NG_HELPER(long, map_update, (void *, const void *, const void *, u64), 2);
 NG_HELPER(long, map_delete, (void *, const void *), 3);
 NG_HELPER(u64, ktime_ns, (void), 5);
+NG_HELPER(u32, cur_cpu, (void), 8);
 NG_HELPER(u64, cur_pid_tgid, (void), 14);
 NG_HELPER(u64, cur_uid_gid, (void), 15);
 NG_HELPER(long, cur_comm, (void *buf, u32 len), 16);
@@ -128,13 +129,14 @@ SEC("maps") struct bpf_map_def rhits = {
 	.value_size = sizeof(u64), .max_entries = 16384,
 };
 /* event FIFO: ringbuf consumer pages cannot be mmapped from the ksu
- * domain (FINDINGS §3), so events go through a syscall-readable array */
+ * domain (FINDINGS §3), so events go through a syscall-readable array,
+ * one ring per CPU (emit_event); eq_wpos holds each CPU's write position */
 SEC("maps") struct bpf_map_def eq = {
 	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(u32),
 	.value_size = sizeof(struct ng_event), .max_entries = NG_EQ_SLOTS,
 };
 SEC("maps") struct bpf_map_def eq_wpos = {
-	.type = BPF_MAP_TYPE_ARRAY, .key_size = sizeof(u32),
+	.type = BPF_MAP_TYPE_PERCPU_ARRAY, .key_size = sizeof(u32),
 	.value_size = sizeof(u64), .max_entries = 1,
 };
 
@@ -149,19 +151,31 @@ static __always_inline __attribute__((unused)) u32 my_htonl(u32 v)
 #define THROTTLE_OK_NS   2000000000ULL  /* 2 s    */
 #define THROTTLE_DENY_NS 200000000ULL   /* 200 ms */
 
+/* Every CPU writes its own ring: kernels before 5.12 have no atomic
+ * fetch-add (the verifier refuses it: "BPF_STX uses reserved fields"), and
+ * no core waits for another one's cache line. A program preempted between
+ * reading its counter and storing the event may share the slot with one
+ * that ran meanwhile; each event carries its position (seq) and the reader
+ * takes a slot only when seq matches, so a lost slot is skipped, never read
+ * twice. The counter moves after the store and only by xadd (result unused:
+ * no fetch). */
 static __always_inline __attribute__((unused)) void emit_event(struct ng_event *ev)
 {
-	u32 z = 0;
-	u64 *w = map_lookup(&eq_wpos, &z);
+	u32 z = 0, cpu = cur_cpu();
+	if (cpu >= NG_EQ_CPUS)
+		return;
+	u64 *w = map_lookup(&eq_wpos, &z); /* this CPU's counter */
 	if (!w)
 		return;
-	u64 old = __sync_fetch_and_add(w, 1); /* lock xadd: returns old */
-	u32 slot = (u32)(old % NG_EQ_SLOTS);
+	u64 pos = *w;
+	u32 slot = cpu * NG_EQ_PER_CPU + (u32)(pos % NG_EQ_PER_CPU);
+	ev->seq = (u32)pos;
 	struct ng_event *dst = map_lookup(&eq, &slot);
 	if (dst)
 		__builtin_memcpy(dst, ev, sizeof(*dst));
 	else
 		map_update(&eq, &slot, ev, 0);
+	__sync_fetch_and_add(w, 1);
 }
 
 /* throttle key: v6 addresses fold all four words, so different hosts in

@@ -122,7 +122,7 @@ struct ng_event {
 	__u64 ts_ns;
 	__u32 pid;          /* tgid (0 = egress, no task context) */
 	__u32 uid;
-	__u32 cookie;
+	__u32 seq;          /* position in its CPU's event ring   */
 	__u8  reason;       /* enum ng_evt_reason                 */
 	__u8  fam;          /* 4 | 6                              */
 	__u8  proto;        /* 6 | 17                             */
@@ -201,7 +201,12 @@ struct ng_flow {
 
 #define NG_UID_ANY 0xfffffffeU  /* wildcard-uid policy rows */
 
-#define NG_EQ_SLOTS   2048
+/* Event queue: one ring of NG_EQ_PER_CPU slots per CPU (see emit_event in
+ * netgate_common.h). CPU c owns eq slots [c * NG_EQ_PER_CPU, (c + 1) *
+ * NG_EQ_PER_CPU); events of CPUs past NG_EQ_CPUS are not recorded. */
+#define NG_EQ_CPUS    16
+#define NG_EQ_PER_CPU 256
+#define NG_EQ_SLOTS   (NG_EQ_CPUS * NG_EQ_PER_CPU)
 #define NG_EQ_RECSZ   128   /* room for ng_event + slack */
 
 /* map names used by loader/daemon */

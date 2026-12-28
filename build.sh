@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# build.sh — netgate-ksu: compile BPF object, daemon, patched netd, module zip.
+# build.sh — netgate-ksu: compile BPF objects, daemon, module zip.
+# The netd overlay is made on the phone (netgated netd-patch, customize.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -9,13 +10,9 @@ SYS=$NDK/sysroot
 ANDROID_API=${ANDROID_API:-33}
 OUT=out
 BPF_INC="-I bpf -I $SYS/usr/include/aarch64-linux-android"
-ROM_NETD=${ROM_NETD:-}
-if [ "x${ROM_NETD}" = x ]; then
-    echo "DEP: Please specify path to your netd binary as ROM_NETD env variable (/system/system/bin/netd on the device or in ROM)"
-    exit 1
-fi
-
-mkdir -p "$OUT/system/bin" "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot" "$OUT/companion"
+# an overlay or stock hash left by an older build must not ship
+rm -rf "$OUT/system" "$OUT/config/netd.stock.sha256"
+mkdir -p "$OUT/bin" "$OUT/bpf" "$OUT/scripts" "$OUT/config" "$OUT/webroot" "$OUT/companion"
 
 echo "== companion app =="
 APK=companion/out/netgate-companion.apk
@@ -34,22 +31,22 @@ echo "== bpf object =="
 	-c bpf/netgate_obs.bpf.c -o "$OUT/bpf/netgate_obs.bpf.o" $BPF_INC
 
 echo "== netgated (static aarch64) =="
-SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c src/netdns.c src/viz.c src/comp.c"
+SRC="src/main.c src/route.c src/util.c src/json.c src/bp.c src/plane.c src/dns.c src/pol.c src/mon.c src/hist.c src/fw.c src/radio.c src/api.c src/persist.c src/netdns.c src/viz.c src/comp.c src/netdpatch.c"
 "$CC" --target=aarch64-linux-android$ANDROID_API --sysroot="$SYS" \
 	-O2 -Wall -Wextra -Wno-unused-parameter -static \
 	-Isrc -Ibpf $SRC -o "$OUT/bin/netgated"
 "$NDK/bin/llvm-strip" "$OUT/bin/netgated"
 
-echo "== patched netd =="
-python3 tools/patch_netd.py "$ROM_NETD" "$OUT/system/bin/netd"
-# customize.sh installs the patched netd only over this exact stock binary
-sha256sum "$ROM_NETD" | cut -d' ' -f1 > "$OUT/config/netd.stock.sha256"
 
 echo "== stage module =="
-cp module.prop customize.sh service.sh autostart.sh action.sh uninstall.sh system.prop sepolicy.rule "$OUT/"
+cp module.prop customize.sh service.sh post-fs-data.sh autostart.sh action.sh uninstall.sh system.prop sepolicy.rule "$OUT/"
 cp scripts/*.sh "$OUT/scripts/"
 cp config/*.json config/*.sh config/*.conf "$OUT/config/" 2>/dev/null || true
 cp webroot/* "$OUT/webroot/"
+# Magisk installs a module through its update-binary (KernelSU ignores it)
+mkdir -p "$OUT/META-INF/com/google/android"
+cp META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script \
+	"$OUT/META-INF/com/google/android/"
 
 VERSION="$(grep '^version=' "module.prop" | cut -d= -f2)"
 STAMP="$(date -u +%Y%m%d%H%M)"

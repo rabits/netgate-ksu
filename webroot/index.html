@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>🛡 NetGate</h1>
-  <div class="sub">default-deny eBPF firewall · Honor Magic V5</div>
+  <div class="sub">default-deny eBPF firewall · KernelSU / Magisk</div>
   <div id="globalBadges"></div>
 </header>
 
@@ -43,12 +43,12 @@
       <button id="btnWifiToggle" title="Turn WiFi on. Allowed by the firewall immediately (portal + your rules still apply).">📶 WiFi</button>
       <button id="btnDataToggle" title="Turn cellular data on (SIM must be present).">📡 LTE</button>
     </div>
-    <div class="hint">Radios you enable here become the <b>desired state</b>: after any reboot NetGate boots the phone in airplane mode, brings the firewall up, then restores exactly these radios.</div>
+    <div class="hint" id="radioHint">Radios you enable here become the <b>desired state</b>: after any reboot NetGate boots the phone in airplane mode, brings the firewall up, then restores exactly these radios.</div>
   </div>
 
   <div class="card" id="shadowCard">
-    <div class="row"><div><b>Settings shadow</b>
-      <div class="hint">The real settings files say airplane ON with WiFi and mobile data OFF, so every reboot starts offline until the firewall is up; then your radios are restored. Framework writes land on tmpfs copies; NetGate writes each change to disk behind them (radios pinned), so every other setting you change survives any reboot, a crash included.</div></div></div>
+    <div class="row"><div><b id="shadowTitle">Settings shadow</b>
+      <div class="hint" id="shadowHint">The real settings files say airplane ON with WiFi and mobile data OFF, so every reboot starts offline until the firewall is up; then your radios are restored. Framework writes land on tmpfs copies; NetGate writes each change to disk behind them (radios pinned), so every other setting you change survives any reboot, a crash included.</div></div></div>
     <div class="row" id="bindDots"></div>
 
   </div>
@@ -385,9 +385,12 @@
       a discovery tool, not a protection state.</li>
       <li>System captive-portal checks get an automatic allow (you'll see rule “portal”); they leak
       only “am I online?” probes, no app data.</li>
-      <li>Modem-side OTA (FOTA/OMA-DM) and IMS are outside the HLOS and unaffected by rules.</li>
+      <li>Modem-side OTA (FOTA/OMA-DM) is outside the HLOS and unaffected by rules. IMS is too on
+      Qualcomm phones; on Samsung (Exynos) VoLTE/VoWiFi run in Android as the system uid
+      (<code>com.sec.imsservice</code>): without rules for its P-CSCF / ePDG servers calls over
+      LTE and Wi-Fi may fail.</li>
       <li>After a KernelSU/BakaSU module change, run <code>ksud soft-reboot</code> once for the
-      patched netd to take effect.</li>
+      patched netd to take effect (Magisk: reboot).</li>
     </ul>
   </div>
 </section>

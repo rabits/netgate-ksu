@@ -136,6 +136,17 @@ async function loadStatus() {
   $('btnApOn').classList.toggle('on', !!r.airplane_on);
   $('btnWifiToggle').classList.toggle('on', !!r.wifi_on);
   $('btnDataToggle').classList.toggle('on', !!r.mobile_on);
+  const boot = st.boot || {};
+  if (boot.mode === 'early') { /* root with the boot (Magisk): nothing is shadowed */
+    $('radioHint').textContent = 'The radios are Android\'s: they come up after the firewall at every boot, as you left them. ' +
+      'Airplane ON here is the quick way to cut everything.';
+    $('shadowTitle').textContent = 'Boot';
+    $('shadowHint').textContent = `Root comes with the system (${boot.root || 'Magisk'}): the firewall starts before apps and radios, ` +
+      'so the phone does not boot in airplane mode, the radios stay as Android keeps them and settings are saved as usual.';
+    $('bindDots').innerHTML = `<span class="bdot"><span class="dot ok" title="netgated was started at boot, before the framework"></span>firewall starts with the system</span>` +
+      netdDot(st.netd);
+    return;
+  }
   const dots = [['persistent_properties', m.persistent_properties], ['settings_global', m.settings_global],
                 ['settings_secure', m.settings_secure], ['settings_system', m.settings_system]];
   /* one unbreakable item per dot, so narrow screens wrap between items */
@@ -152,7 +163,25 @@ async function loadStatus() {
         : m.property_mode !== 'dir' ? 'Property directory not covered: session property changes are not saved. See netgate.log'
         : 'Session changes are NOT reaching the disk: ' + errs.join('; ');
       return `<span class="bdot"><span class="dot ${ok ? 'ok' : 'off'}" title="${title}"></span>session saved</span>`;
-    })();
+    })() + netdDot(st.netd);
+}
+
+/* the netd overlay: made at install and at every boot from the phone's own
+ * netd (netd.install says what came of it), checked on the running netd */
+function netdDot(nd) {
+  if (!nd) return '';
+  const rec = nd.install || '', kind = rec.split(' ')[0], why = rec.replace(/^[^:]*:\s*/, '');
+  const dot = (cls, label, title) =>
+    `<span class="bdot"><span class="dot ${cls}" title="${esc(title)}"></span>${label}</span>`;
+  if (nd.running === 'overlay')
+    return dot('ok', 'netd overlay', `The running netd is the overlay (profile ${nd.profile}): its chains cannot get above the firewall's anchor`);
+  if (kind === 'overlay')
+    return dot('warn', 'netd overlay pending', 'Made, but the running netd is still the stock one: it takes effect when netd restarts (reboot; KernelSU late-load: ksud soft-reboot). ' + why);
+  if (kind === 'error')
+    return dot('err', 'netd overlay failed', 'No overlay: ' + why + '. The watchdog keeps the anchor first.');
+  if (kind === 'none')
+    return dot('off', 'no netd overlay', 'This netd is not one the overlay knows (' + why + '); none is needed where netd appends its chains. The watchdog keeps the anchor first.');
+  return '';
 }
 
 $('btnEnforce').onclick = async () => { await ctl('mode', { mode: 'enforce' }); toast('enforce: traffic without rules is blocked'); loadStatus(); };
@@ -909,21 +938,33 @@ $('btnSaveCfg').onclick = async () => {
   if (r.ok) setTimeout(showUpstreamNow, 2500); /* the network lookup takes a moment */
 };
 const FLAG_HINTS = {
+  WEBUI_ACTIVITY: 'the app that opens this WebUI from Action (an am start component)',
+  BOOT_MODE: 'early = the firewall starts with the system (Magisk); late = airplane-first boot for root that arrives after the UI (KernelSU late-load); auto picks by root manager. Next boot.',
   AUTO_START: 'run the whole pipeline when GhostLock/BakaSU finish late-load',
-  AUTO_MOUNT: 'establish the tmpfs shadow of settings files (this is what guarantees boot-in-airplane)',
+  AUTO_MOUNT: 'establish the tmpfs shadow of settings files (this is what guarantees boot-in-airplane). Late boot only.',
   AUTO_FIREWALL: 'start enforcement (eBPF + chains + DNS gate). Without it the module only mounts the shadow.',
-  AUTO_UNLOCK: 'after the firewall is up, restore radios to the desired state. Off = stay in airplane until you toggle in this UI.',
-  ALLOW_RESTORE: 'emergency brake: even with AUTO_UNLOCK, next boot stays in airplane',
+  AUTO_UNLOCK: 'after the firewall is up, restore radios to the desired state. Off = stay in airplane until you toggle in this UI. Late boot only.',
+  ALLOW_RESTORE: 'emergency brake: even with AUTO_UNLOCK, next boot stays in airplane. Late boot only.',
   FORCE_IMS_DISABLE: 'keep vendor IMS/data-bearer awake logic quiet while shadowed (recommended)',
 };
 async function loadFlags() {
   const r = await ctl('flags');
   const f = r.flags || {};
-  $('confFlags').innerHTML = Object.keys(f).map(k =>
-    `<div class="row"><div title="${esc(FLAG_HINTS[k] || '')}"><b>${esc(k)}</b>
-      <div class="hint">${esc(FLAG_HINTS[k] || 'custom flag')}</div></div>
+  const head = k => `<div title="${esc(FLAG_HINTS[k] || '')}"><b>${esc(k)}</b>
+      <div class="hint">${esc(FLAG_HINTS[k] || 'custom flag')}</div></div>`;
+  $('confFlags').innerHTML = Object.keys(f).map(k => k === 'BOOT_MODE'
+    ? `<div class="row">${head(k)}<select id="selBootMode">${['auto', 'early', 'late'].map(v =>
+        `<option${f[k] === v ? ' selected' : ''}>${v}</option>`).join('')}</select></div>`
+    : f[k] !== '0' && f[k] !== '1' /* a value of its own (WEBUI_ACTIVITY): shown, edited in the file */
+    ? `<div class="row">${head(k)}<code class="flagval">${esc(f[k])}</code></div>`
+    : `<div class="row">${head(k)}
       <label class="sw"><input type="checkbox" data-k="${esc(k)}" ${f[k] === '1' ? 'checked' : ''}/><span>${f[k] === '1' ? 'on' : 'off'}</span></label></div>`).join('')
     + '<div class="hint">Flag changes are written to config/module.conf and take effect on the next autostart.</div>';
+  const sb = $('selBootMode');
+  if (sb) sb.onchange = async () => {
+    await ctl('flags.set', { key: 'BOOT_MODE', value: sb.value });
+    toast('BOOT_MODE → ' + sb.value + ' (next boot)');
+  };
   document.querySelectorAll('#confFlags input').forEach(c => c.onchange = async () => {
     await ctl('flags.set', { key: c.dataset.k, value: c.checked ? '1' : '0' });
     toast(c.dataset.k + ' → ' + (c.checked ? '1' : '0') + ' (next boot)');

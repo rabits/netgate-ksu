@@ -7,6 +7,10 @@ authoritative layer** plus an iptables (`DD` chain) fail-closed net. Loaded by
 BakaSU after GhostLock late-load (`autostart.sh`), or manually via Module
 Action → Start.
 
+The same module also runs under **Magisk** on phones whose root comes with
+the boot; there the firewall simply starts before anything can talk (see
+[Other phones: Samsung Galaxy S22 with Magisk](#other-phones-samsung-galaxy-s22-with-magisk)).
+
 | Status | Apps | Monitor → Live |
 |---|---|---|
 | ![WebUI Status](docs/screenshot_02.jpg) | ![WebUI Apps](docs/screenshot_01.jpg) | ![WebUI Monitor, live events](docs/screenshot_03.jpg) |
@@ -414,10 +418,12 @@ The device comes back boot-in-airplane, protected by default.
 | `bin/netgated` | daemon (static, aarch64) — loader, gate, API, watchdog |
 | `bpf/netgate.bpf.o` | enforcement: connect4/6 + sendmsg4/6 sock_addr hooks, recvmsg4/6 reverse translation of DNS replies |
 | `bpf/netgate_obs.bpf.o` | observability + per-packet authority: cgroup/egress, byte counting: cgroup/ingress |
-| `system/bin/netd` | patched netd (same-length `%s`→`%%s` nullify of its iptables jump so the DD anchor survives `iptablesRestore`; built by `tools/patch_netd.py`, verified byte-identical size) |
+| `system/bin/netd` | netd overlay, made **on the phone** from its own netd by `netgated netd-patch` (`src/netdpatch.c`) at install and at every boot: same-length neutralization of the templates that link netd's chains above the DD anchor, for the netd builds it has a profile for (Honor). Any other netd gets none. See [The netd overlay](#the-netd-overlay) |
+| `post-fs-data.sh` | every boot, before the modules are mounted: makes the netd overlay again from this boot's netd (an OTA's netd never runs under an overlay made from the old one) |
+| `META-INF/com/google/android/` | the standard Magisk module installer (KernelSU ignores it) |
 | `config/policy.json` | policy store (mode, per-app rules, host/IP rules, upstreams, `upstream_network`) |
 | `/data/adb/netgate_ksu/` | what the daemon keeps: `policy.json`, `history.tsv`, `learned.tsv` (opened addresses), `owners.tsv` (which package has which uid), logs |
-| `config/module.conf` | pipeline toggles (AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
+| `config/module.conf` | pipeline toggles (BOOT_MODE / AUTO_MOUNT / AUTO_FIREWALL / AUTO_UNLOCK …) |
 | `webroot/` | KernelSU WebUI (status, apps, rules, live monitor + network map `viz.js`, prompts, stats) |
 | `scripts/apply_netgate.sh` | start daemon (systemctl-ish helper) |
 | `companion/netgate-companion.apk` | companion app (status card, access questions); sources in `companion/`, installed by `customize.sh` |
@@ -427,13 +433,14 @@ The device comes back boot-in-airplane, protected by default.
 ## Build & install
 
 ```sh
-./build.sh                # clang → BPF objects + netgated + patched netd + zip
-# flash out/netgate-ksu.zip via KernelSU/SukiSU, reboot, let GhostLock+BakaSU
-# run autostart.sh, then open the module's WebUI.
+./build.sh                # clang → BPF objects + netgated + zip
+# KernelSU/SukiSU: flash the zip, reboot, let GhostLock+BakaSU run
+# autostart.sh, then open the module's WebUI.
+# Magisk: install the zip from the Magisk app, reboot.
 ```
 
-`build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...` and the unpacked ROM
-(`ROM_NETD=...` env to override the source netd path).
+`build.sh` needs NDK r27+ at `/opt/android/sdk/ndk/...`. No ROM is needed:
+the netd overlay is made on the phone.
 
 The companion app is built by `companion/build.sh` (SDK platform 36 and
 build-tools, JDK) and signed with the release keystore: it asks for the
@@ -493,8 +500,9 @@ of an open UDP flow dropped on egress, `OK` = reached the ESP32.
 * `--stage manual` (module not installed): runs a private daemon from
   `/data/local/tmp/ngtest`, then crash/restart (fail-closed, stale-set
   detach) and full detach; removes everything afterwards.
-* `--stage installed`: checks the boot pipeline (daemon up, patched netd
-  running, bind-pins), exports the policy, imports a test policy (monitor
+* `--stage installed`: checks the boot pipeline (daemon up, the netd
+  overlay running where one was made, none where netd is not one it knows,
+  bind-pins on a late boot), exports the policy, imports a test policy (monitor
   for the baselines, then enforce), runs the same suite and restores the
   exported policy.
 
@@ -511,46 +519,6 @@ adb shell su -c 'iptables -S OUTPUT | head -2'        # first jump: -A OUTPUT -j
 adb shell su -c 'ls /sys/fs/bpf/netgate'               # pinned maps + progs
 adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgated
 ```
-
-## Release notes
-
-**Unreleased**
-* Fix: rules made for an app right after its installation were kept for its
-  uid and passed to whichever app got that uid later, with the history. See
-  "Rules belong to packages"; existing `uid:N` rules are moved to the package
-  that has the uid at the first start.
-* Fix: names of the local network could stay "unknown host" until the network
-  was left, when an app asked for them while the network was coming up.
-* Fix: after a restart of the daemon (every boot) allowed apps were refused
-  until they looked their servers up again.
-* Rules tab redesigned: one card per app, search, a filter for allow / deny /
-  off, sorting by app, destination, last use, hits or creation. Tap a rule to
-  edit it; delete is in the editor and asks first. Apps that have only a mode
-  are listed below the rules.
-* Fix: long package names and addresses ran out of their cards (Rules, the
-  app page, the tab bar); IPv6 addresses are shown with their zeros folded.
-* Fix: an app opened in the WebUI soon after its installation stayed listed
-  by its package name for good.
-
-**3.0.0**
-* Network map records only while it is open by default (`viz_capture`:
-  auto / always / off); the BPF programs count bytes only while it records.
-  Not-recorded stretches are hatched on the timeline.
-* Faster map reads: one batch syscall per second, O(1) eviction, idle
-  kernel entries deleted in one batch; memory is freed when nothing is
-  recorded.
-* Egress no longer re-reports allowed packets of running flows (connect /
-  sendmsg already did); hook counters are per-CPU.
-* DNS rule matching caches app uids (300 apps × 100 hosts: 226 → 2.7 µs).
-* Fix: IPv4 addresses written as `::ffff:a.b.c.d` (every `java.net` socket
-  on Android is AF_INET6) were checked against IPv6 rules, so IPv4 allow
-  rules never matched them and such connections were refused.
-* Fix: the map never loaded in a plain browser (the loopback HTTP page did
-  not serve `viz.js`).
-* Map: tap the focused item again, double-tap the map or press
-  **◀ All traffic** to leave a focus.
-* Settings shadow indicators wrap on narrow screens; checkboxes no longer
-  stretch across the row.
 
 ## Known coverage limits (v1)
 
@@ -598,3 +566,95 @@ adb shell su -c 'netstat -lnup | grep :53'             # 127.0.0.1:53 == netgate
 Note: in enforce mode connectivity *from root itself* is also governed
 (ping to the LAN gateway fails until an allow rule exists — that is the
 feature working, not a broken association).
+
+## Boot flow (boot-time root: Magisk)
+
+`BOOT_MODE` in `config/module.conf` picks the flow: `late` (above), `early`,
+or `auto` (early on Magisk, late otherwise).
+
+1. `post-fs-data.sh` makes the netd overlay again from this boot's netd,
+   before Magisk mounts the modules (see [The netd overlay](#the-netd-overlay)).
+2. Magisk applies `sepolicy.rule` (written by `customize.sh` for the
+   `magisk` domain: the daemon and its BPF programs live there).
+3. `service.sh` runs at late_start service, while zygote is starting, and
+   starts `netgated` at once: no wait for `boot_completed`, no settings
+   shadow, no radio forcing (`--boot early`: the daemon tracks the radios but
+   never restores them at boot; the WebUI buttons and PANIC still act). Apps
+   and the radios come up after the firewall, so there is nothing to boot
+   offline for, and `system.prop` is not installed (`persist.radio.airplane_mode_on`
+   is kept by MagicOS, by nothing on other ROMs, and would read as airplane
+   mode forever).
+4. Before the daemon starts, `apply_netgate.sh` checks the live policy for
+   `allow netd magisk bpf prog_run` and adds it with `magiskpolicy --live`
+   if it is missing (a start right after the install, a phone where Magisk
+   found no place for module rules). Without it the start is refused: netd
+   would crash on its next `iptables-restore` and take zygote with it.
+5. netd starts after the daemon and replaces its egress/ingress programs
+   (flags 0, as on Honor): the watchdog puts them back within 2 s, the
+   connect/sendmsg hooks (slots netd does not use) and DD filter meanwhile.
+6. After `boot_completed` the captive-portal settings are set as in the late
+   flow (validation probes go to the URL the "portal" rule allows).
+
+## The netd overlay
+
+A netd that links its chains into filter `OUTPUT` with inserts
+(`-I OUTPUT …`) gets them above the DD anchor again on every
+`iptablesRestore`. The overlay replaces exactly those templates with
+same-length ones that netd's own checked error path refuses, nothing else.
+
+`netgated netd-patch <netd> <overlay>` (`src/netdpatch.c`) knows the netd
+builds that need it by profile: every template of a profile must occur
+exactly once (Honor MagicOS: `-I OUTPUT -j %s`, `-I OUTPUT -j honor_firewall`,
+`%s OUTPUT -j %s`). It writes the overlay atomically, checks that it differs
+from stock in exactly those bytes, and leaves an identical file untouched.
+An input that already is the overlay (a module update reads
+`/system/bin/netd` with the old overlay mounted) is recognized and the
+stock bytes are recovered exactly. Exit 0 = overlay made, 1 = this netd is
+not one it knows (no overlay), 2 = error (no overlay);
+`netgated netd-patch --check <file>` only names what the file is.
+
+`customize.sh` runs it at install and prints the outcome in the manager's
+install log; `post-fs-data.sh` runs it again at every boot. Both label the
+file `netd_exec` and check the label (init starts netd only from such a
+file), remove the overlay on any failure, and record the outcome in
+`/data/adb/netgate_ksu/netd_overlay`. `status` reports it with what the
+*running* netd is (`/proc/<netd pid>/exe`): `netd.running` = `overlay` /
+`stock` / `unknown`, `netd.install` = the record. The WebUI shows it under
+Status: green = the overlay runs, yellow = made but netd not restarted yet
+(late-load: `ksud soft-reboot`), red = failed, grey = none for this netd.
+
+A netd that only appends its chains (AOSP `-A %s -j %s`, Samsung) needs no
+overlay: they stay below DD, and the watchdog keeps DD first in any case.
+
+## Other phones: Samsung Galaxy S22 with Magisk
+
+Checked on an SM-S901B (Exynos 2200, One UI 4 / Android 12, kernel
+5.10.66 GKI, Magisk 28.1), 2026-12-27:
+
+* **Kernel 5.10.** It has no atomic fetch-add for BPF (5.12+): the event
+  queue is one ring per CPU (`eq_wpos` per-CPU, events carry their ring
+  position `seq`; the daemon takes a slot only when `seq` matches and sorts
+  each batch by time). The 5.10 verifier also refuses map values with
+  uninitialized padding (`ng_port_owner` is zeroed). `netgated verify`
+  passes all 10 programs on 5.10 and on Honor's 6.6.
+* netd holds ingress/egress/sock_create with flags 0 as on Honor; the
+  connect/sendmsg/recvmsg slots are free. SELinux lets netd run only
+  bpfloader's programs, hence the `magisk` sepolicy rule.
+* netd has none of the Honor templates (1 of 3): no overlay. Samsung inserts
+  only its (empty) Knox VPN chains at the top of `OUTPUT`; the watchdog keeps
+  DD first.
+* **VoLTE / VoWiFi run in Android**, not in the modem: `com.sec.imsservice`
+  as uid 1000 (system), over the IMS PDN and the `epdg*` interfaces. With
+  the "system" bucket on deny, IMS registration is refused and calls over
+  LTE/Wi-Fi may fail: give the system bucket rules for the P-CSCF addresses
+  (`dumpsys connectivity` shows them per network) and the ePDG servers.
+  `FORCE_IMS_DISABLE` (`persist.vendor.ims.disable`) is Qualcomm-only.
+* A VPN firewall (NetGuard) on the same phone re-sends every app's traffic
+  from its own uid: turn it off, or give it Allow mode.
+* Magisk has no WebUI: use a WebUI app for modules (KsuWebUI) or a browser at
+  `http://127.0.0.1:50240/?t=<api.token>`; `scripts/open_webui.sh` tries
+  `WEBUI_ACTIVITY` (module.conf), BakaSU, KsuWebUI, then the browser. Without
+  the KernelSU package API there are no app icons/labels in Apps.
+* While netgate's egress/ingress programs are attached (both phones), netd's
+  own (per-app traffic stats, Doze/standby/battery-saver network blocking)
+  are not running.

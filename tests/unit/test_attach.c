@@ -24,6 +24,7 @@ static int fails, checks;
 void ng_log(const char *fmt, ...) { (void)fmt; }
 void mon_push(const struct ng_event *e) { (void)e; }
 int read_file(const char *p, char **o, size_t *l) { (void)p; (void)o; (void)l; return -1; }
+int ng_possible_cpus(void) { return 1; }
 
 /* ---- kernel model: program fd == id + FD0 ---- */
 #define FD0 100000

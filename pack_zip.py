@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pack_zip.py — assemble netgate-ksu KernelSU module zip from out/."""
+"""pack_zip.py — assemble the netgate-ksu module zip (KernelSU / Magisk) from out/."""
 import os
 import sys
 import zipfile
@@ -10,7 +10,7 @@ OUT = ROOT / "out"
 ZIP = ROOT / f"netgate-ksu_{sys.argv[1]}.zip"
 
 EXEC = {
-    "service.sh", "autostart.sh", "action.sh", "uninstall.sh", "customize.sh",
+    "service.sh", "post-fs-data.sh", "autostart.sh", "action.sh", "uninstall.sh", "customize.sh",
     "common.sh", "mount_netgate.sh", "unmount_netgate.sh", "apply_netgate.sh",
     "restore_network.sh", "status.sh", "netgated",
 }
@@ -32,7 +32,8 @@ def main() -> int:
     if not OUT.is_dir():
         print("run build.sh first", file=sys.stderr)
         return 1
-    needed = ["module.prop", "customize.sh", "system.prop", "sepolicy.rule", "service.sh", "bin/netgated",
+    needed = ["module.prop", "customize.sh", "system.prop", "sepolicy.rule", "service.sh",
+              "post-fs-data.sh", "META-INF/com/google/android/update-binary", "bin/netgated",
               "bpf/netgate.bpf.o", "config/policy.json", "webroot/index.html",
               "companion/netgate-companion.apk"]
     have = {str(f) for f in walk()}

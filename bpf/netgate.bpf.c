@@ -20,8 +20,8 @@
 #include "netgate_common.h"
 
 /*
- * NDK uapi struct bpf_sock_addr predates later fields; the on-device
- * kernel (6.6) layout we rely on is pinned explicitly here.
+ * NDK uapi struct bpf_sock_addr predates later fields; the layout we rely
+ * on (the same up to msg_src_ip6 in 5.10 and 6.6) is pinned explicitly here.
  */
 struct ng_addr_ctx {
 	__u32 user_family;   /* 0  */

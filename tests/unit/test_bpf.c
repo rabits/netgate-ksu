@@ -116,6 +116,9 @@ static u64 h_uid(void) { return ((u64)fake_uid << 32) | fake_uid; }
 static u64 h_ktime(void) { return fake_now; }
 static u64 h_pid(void) { return 4242ULL << 32; }
 static long h_comm(void *b, u32 l) { strncpy(b, "tester", l); return 0; }
+/* one emulated CPU at a time: the per-CPU eq_wpos is a single value here */
+static u32 fake_cpu;
+static u32 h_cpu(void) { return fake_cpu; }
 
 static void reset(void)
 {
@@ -191,6 +194,7 @@ int main(void)
 	ktime_ns = h_ktime;
 	cur_pid_tgid = h_pid;
 	cur_comm = h_comm;
+	cur_cpu = h_cpu;
 
 	struct ng_flags f = { .mode = NG_MODE_ENFORCE };
 	u32 rule;
@@ -339,6 +343,30 @@ int main(void)
 	maybe_emit(10020, 6, v6a, 6, 443, NG_EV_DENY, 0, fake_now + 400000000ULL, 1);
 	maybe_emit(10020, 6, v6b, 6, 443, NG_EV_DENY, 0, fake_now + 400000001ULL, 1);
 	CHECK(*wpos == 4, "v6 hosts in one /32 are distinct flows");
+
+	printf("[event rings per CPU]\n");
+	ev = h_lookup(&eq, &(u32){ 3 });
+	CHECK(ev && ev->seq == 3, "an event carries its ring position (%u)", ev ? ev->seq : 0);
+	fake_cpu = 5;
+	u32 a2 = ip4("7.7.7.8");
+	maybe_emit(10021, 4, &a2, 6, 443, NG_EV_DENY, 0, fake_now + 500000000ULL, 1);
+	u32 s5 = 5 * NG_EQ_PER_CPU + 4;
+	ev = h_lookup(&eq, &s5);
+	CHECK(ev && ev->uid == 10021 && ev->seq == 4 && *wpos == 5,
+	      "CPU 5 writes its own ring (slot %u)", s5);
+	*wpos = NG_EQ_PER_CPU + 2; /* the ring wrapped: position 258 -> slot 2 */
+	u32 a3 = ip4("7.7.7.9");
+	maybe_emit(10022, 4, &a3, 6, 443, NG_EV_DENY, 0, fake_now + 600000000ULL, 1);
+	u32 s5w = 5 * NG_EQ_PER_CPU + 2;
+	ev = h_lookup(&eq, &s5w);
+	CHECK(ev && ev->uid == 10022 && ev->seq == NG_EQ_PER_CPU + 2,
+	      "a wrapped ring reuses its slots, seq tells the laps apart");
+	fake_cpu = NG_EQ_CPUS;
+	u64 before = *wpos;
+	u32 a4 = ip4("7.7.7.10");
+	maybe_emit(10023, 4, &a4, 6, 443, NG_EV_DENY, 0, fake_now + 700000000ULL, 1);
+	CHECK(*wpos == before, "CPUs past NG_EQ_CPUS record nothing");
+	fake_cpu = 0;
 
 	printf("[dns reverse translation]\n");
 	reset();

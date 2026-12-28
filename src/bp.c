@@ -849,38 +849,66 @@ int bp_next(const char *map, const void *k, void *nk)
 	return sys_bpf(BPF_MAP_GET_NEXT_KEY, &a, sizeof a) == 0 ? 0 : -1;
 }
 
-/* ---- ring buffer consumer ---- */
+/* ---- event queue consumer ----
+ * One ring per CPU (emit_event, netgate_common.h): eq_wpos is a per-CPU
+ * counter, CPU c writes eq slots [c * NG_EQ_PER_CPU, (c + 1) * NG_EQ_PER_CPU).
+ * A slot is taken only when its seq is the position read for it (a slot two
+ * programs raced for, or one already overwritten, is skipped). Each drain
+ * hands the events of all rings to mon.c in time order. */
 
-static uint64_t eq_rpos;
+static uint64_t eq_rpos[NG_EQ_CPUS];
+
+/* write positions of the rings; returns how many rings there are */
+static int eq_wpos_read(uint64_t *w)
+{
+	static uint64_t *all; /* one value per possible CPU, for the kernel */
+	int ncpu = ng_possible_cpus();
+	uint32_t z = 0;
+	int n = ncpu < NG_EQ_CPUS ? ncpu : NG_EQ_CPUS;
+	if (!all)
+		all = calloc((size_t)ncpu, sizeof *all);
+	if (!all || bp_get("eq_wpos", &z, all) < 0)
+		return 0;
+	memcpy(w, all, (size_t)n * sizeof *w);
+	return n;
+}
 
 int bp_ring_start(void)
 {
-	uint64_t w = 0;
-	uint32_t z = 0;
-	if (bp_get("eq_wpos", &z, &w) == 0)
-		eq_rpos = w; /* start at tail: no historical flood */
+	uint64_t w[NG_EQ_CPUS] = { 0 };
+	int n = eq_wpos_read(w);
+	for (int c = 0; c < n; c++)
+		eq_rpos[c] = w[c]; /* start at tail: no historical flood */
 	return 0;
+}
+
+static int ev_cmp(const void *a, const void *b)
+{
+	uint64_t x = ((const struct ng_event *)a)->ts_ns;
+	uint64_t y = ((const struct ng_event *)b)->ts_ns;
+	return x < y ? -1 : x > y;
 }
 
 int bp_drain_events(void)
 {
-	uint64_t w = 0;
-	uint32_t z = 0;
-	int n = 0;
-	if (bp_get("eq_wpos", &z, &w) < 0)
-		return 0;
-	if (w > eq_rpos + NG_EQ_SLOTS)
-		eq_rpos = w - NG_EQ_SLOTS; /* writer lapped us: oldest intact slot */
-	while (eq_rpos < w) {
-		struct ng_event ev;
-		uint32_t slot = (uint32_t)(eq_rpos % NG_EQ_SLOTS);
-		int rc = bp_get("eq", &slot, &ev);
-		if (rc == 0 && ev.ts_ns)
-			mon_push(&ev);
-		eq_rpos++;
-		if (++n >= NG_EQ_SLOTS)
-			break;
+	static struct ng_event batch[NG_EQ_SLOTS];
+	uint64_t w[NG_EQ_CPUS] = { 0 };
+	int rings = eq_wpos_read(w), n = 0;
+	for (int c = 0; c < rings; c++) {
+		if (w[c] > eq_rpos[c] + NG_EQ_PER_CPU)
+			eq_rpos[c] = w[c] - NG_EQ_PER_CPU; /* lapped: oldest intact slot */
+		for (; eq_rpos[c] < w[c]; eq_rpos[c]++) {
+			uint32_t slot = (uint32_t)c * NG_EQ_PER_CPU +
+			                (uint32_t)(eq_rpos[c] % NG_EQ_PER_CPU);
+			struct ng_event *ev = &batch[n];
+			if (bp_get("eq", &slot, ev) == 0 && ev->ts_ns &&
+			    ev->seq == (uint32_t)eq_rpos[c])
+				n++;
+		}
 	}
+	qsort(batch, (size_t)n, sizeof batch[0], ev_cmp);
+	for (int i = 0; i < n; i++)
+		mon_push(&batch[i]);
 	return n;
 }
 

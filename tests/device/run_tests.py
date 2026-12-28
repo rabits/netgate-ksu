@@ -427,14 +427,26 @@ def installed_checks(r, ph):
     st = ph.ctl("status")
     r.check(st.get("ok"), "boot pipeline started netgated", st)
     mod = "/data/adb/modules/netgate_ksu"
-    pid = su("pidof netd").strip().split()
-    run = su(f"sha256sum /proc/{pid[0]}/exe" if pid else "true").split()
-    ship = su(f"sha256sum {mod}/system/bin/netd").split()
-    r.check(run and ship and run[0] == ship[0], "running netd is the module's patched binary",
-            f"running {run[:1]} module {ship[:1]}")
-    seen = su("ls /system/bin/netd >/dev/null && sha256sum /system/bin/netd").split()
-    r.check(seen and ship and seen[0] == ship[0], "/system/bin/netd resolves to the patched binary",
-            seen[:1])
+    netd = st.get("netd") or {}
+    if (netd.get("install") or "").startswith("overlay"):
+        pid = su("pidof netd").strip().split()
+        run = su(f"sha256sum /proc/{pid[0]}/exe" if pid else "true").split()
+        ship = su(f"sha256sum {mod}/system/bin/netd").split()
+        r.check(run and ship and run[0] == ship[0], "running netd is the module's patched binary",
+                f"running {run[:1]} module {ship[:1]}")
+        seen = su("ls /system/bin/netd >/dev/null && sha256sum /system/bin/netd").split()
+        r.check(seen and ship and seen[0] == ship[0], "/system/bin/netd resolves to the patched binary",
+                seen[:1])
+        r.check(netd.get("running") == "overlay", "status sees the overlay running", netd)
+    else:
+        # a netd the overlay does not know gets none (made on the phone)
+        r.check(su(f"[ -e {mod}/system/bin/netd ] || echo none").strip() == "none",
+                "no overlay for a netd the overlay does not know", netd)
+    if (st.get("boot") or {}).get("mode") == "early":
+        # root with the boot (Magisk): nothing is shadowed, nothing pinned
+        r.check(su(f"[ -e {mod}/state/mounted ] || echo none").strip() == "none",
+                "early boot: no settings shadow", st.get("mounts"))
+        return
     mounts = st.get("mounts") or {}
     r.check(mounts.get("all"), "settings + persistent-property bind-pins active", mounts)
     r.check(mounts.get("property_mode") == "dir",

@@ -215,6 +215,10 @@ static void status_json(sbuf *o)
 	          plane_count(), hist_count(), pol_pkg_count());
 	sb_printf(o, ",\"dns_open_default\":%s,\"learn_floor_s\":%lld",
 	          g_pol.dns_open_default ? "true" : "false", g_pol.learn_floor_s);
+	sb_printf(o, ",\"boot\":{\"mode\":\"%s\",\"root\":\"", g_d.boot_early ? "early" : "late");
+	sb_putsz(o, g_d.root);
+	sb_puts(o, "\"},");
+	netd_status_json(o);
 	sb_puts(o, ",");
 	fw_status_json(o);
 	sb_puts(o, ",");
@@ -353,8 +357,11 @@ static int flags_set(jval *j)
 	for (const char *c = k; *c; c++)
 		if (!((*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_'))
 			return 0;
+	/* module.conf is sourced by the root scripts: a value is one plain
+	 * word (0/1, auto/early/late, a component name), nothing a shell acts on */
 	for (const char *c = v; *c; c++)
-		if (*c == '\n' || *c == '\'' || *c == '"' || *c == '$' || *c == '`')
+		if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') ||
+		      *c == '_' || *c == '.' || *c == '/' || *c == '-'))
 			return 0;
 	char *buf;
 	size_t len;

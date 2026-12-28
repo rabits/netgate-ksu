@@ -10,7 +10,13 @@ STATE_DIR="$MODDIR/state"
 RUNDIR=/data/adb/netgate_ksu
 
 echo "=== netgate-ksu status ==="
-echo "kernelsu: $(grep -q '^kernelsu ' /proc/modules 2>/dev/null && echo loaded || echo MISSING)"
+ROOT=$(ng_root_kind)
+case "$ROOT" in
+  ksu) echo "root: KernelSU ($(grep -q '^kernelsu ' /proc/modules 2>/dev/null && echo 'kernelsu module loaded' || echo 'kernelsu module MISSING'))" ;;
+  *) echo "root: $ROOT" ;;
+esac
+echo "boot: $(ng_boot_mode) (BOOT_MODE=$BOOT_MODE)"
+echo "netd overlay: $(cat "$RUNDIR/netd_overlay" 2>/dev/null || echo 'not recorded')"
 echo "config: AUTO_START=$AUTO_START AUTO_MOUNT=$AUTO_MOUNT AUTO_FIREWALL=$AUTO_FIREWALL AUTO_UNLOCK=$AUTO_UNLOCK"
 echo "bind marker: $([ -f "$STATE_DIR/mounted" ] && echo active || echo inactive)"
 echo "boot pin (real files, next cold boot): $( [ -s "$STATE_DIR/boot_pin" ] && tr '\n' ';' < "$STATE_DIR/boot_pin" || echo 'not recorded')"

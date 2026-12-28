@@ -12,12 +12,14 @@ CFLAGS="-D_GNU_SOURCE -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compa
 
 SRC_CORE="$ROOT/src/pol.c $ROOT/src/plane.c $ROOT/src/dns.c $ROOT/src/mon.c \
   $ROOT/src/hist.c $ROOT/src/fw.c $ROOT/src/route.c $ROOT/src/json.c $ROOT/src/util.c \
-  $ROOT/src/persist.c $ROOT/src/netdns.c $ROOT/src/viz.c $ROOT/src/comp.c"
+  $ROOT/src/persist.c $ROOT/src/netdns.c $ROOT/src/viz.c $ROOT/src/comp.c \
+  $ROOT/src/netdpatch.c"
 
 # the programs share nothing: built and run side by side, printed in turn
 COMP=$OUT/comp
 OWN=$OUT/owner
-mkdir -p "$COMP" "$OWN"
+NETD=$OUT/netd
+mkdir -p "$COMP" "$OWN" "$NETD"
 pids=()
 bg() { local n=$1; shift; { "$@"; } >"$OUT/$n.txt" 2>&1 & pids+=("$n:$!"); }
 wait_all() {
@@ -41,6 +43,9 @@ bg build_comp $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
 bg build_owner $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
   -DNG_RUNDIR="\"$OWN\"" -DNG_PACKAGES_LIST="\"$OWN/packages.list\"" \
   test_owner.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_owner"
+bg build_netd $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" -I. \
+  -DNG_RUNDIR="\"$NETD\"" -DNG_PACKAGES_LIST="\"$NETD/packages.list\"" \
+  test_netd.c fake_bp.c stubs.c $SRC_CORE -o "$OUT/test_netd"
 bg build_bpf $CC $CFLAGS -I"$ROOT/bpf" test_bpf.c -o "$OUT/test_bpf"
 bg build_attach $CC $CFLAGS -I"$ROOT/src" -I"$ROOT/bpf" test_attach.c -o "$OUT/test_attach"
 wait_all || { echo "UNIT TESTS FAILED (build)"; exit 1; }
@@ -50,6 +55,7 @@ bg test_bpf "$OUT/test_bpf"
 bg test_attach "$OUT/test_attach"
 bg test_comp "$OUT/test_comp" "$COMP"
 bg test_owner "$OUT/test_owner" "$OWN"
+bg test_netd "$OUT/test_netd" "$NETD"
 bg test_core "$OUT/test_core" "$OUT"
 wait_all || rc=1
 

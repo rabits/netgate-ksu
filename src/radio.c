@@ -491,6 +491,15 @@ void radio_reconcile(const char *desired_path)
 		radio_set("mobile", want_mb);
 }
 
+/* Boot-time root (Magisk): the firewall is up before any app runs, so the
+ * boot is not airplane-first and there is nothing to restore: the radios are
+ * Android's from the start. Changes are still tracked, our own buttons still
+ * apply (radio_redrive) and a PANIC still forces airplane mode. */
+void radio_monitor_only(void)
+{
+	g_restored = 1;
+}
+
 void radio_redrive(void)
 {
 	g_restored = 0;

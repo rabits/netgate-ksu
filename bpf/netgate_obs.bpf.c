@@ -25,6 +25,15 @@ static __always_inline int v6_is_lo(const u8 *a)
 	return (w[0] | w[1] | w[2]) == 0 && w[3] == my_htonl(1u);
 }
 
+static __always_inline struct ng_port_owner port_owner(u32 uid)
+{
+	struct ng_port_owner po;
+	__builtin_memset(&po, 0, sizeof(po));
+	po.uid = uid;
+	po.ts_ns = ktime_ns();
+	return po;
+}
+
 /* ---------------- cgroup egress ---------------- */
 
 SEC("cgroup/egress")
@@ -80,10 +89,12 @@ int ng_egress(struct __sk_buff *ctx)
 
 	/* loopback plumbing: record DNS source ports for the gate. netd's
 	 * resolver fchown()s its sockets to the requesting app, so the socket
-	 * uid here is the app even though the sender task is netd. */
+	 * uid here is the app even though the sender task is netd.
+	 * port_owner() zeroes the padding after uid: the 5.10 verifier refuses
+	 * a map value with uninitialized stack bytes. */
 	if (fam == 4 && v4_is_loopback(ip4)) {
 		if (dp == 53) {
-			struct ng_port_owner po = { .uid = uid, .ts_ns = ktime_ns() };
+			struct ng_port_owner po = port_owner(uid);
 			u32 pkey = sp;
 			map_update(&dns_port, &pkey, &po, 0);
 		}
@@ -92,7 +103,7 @@ int ng_egress(struct __sk_buff *ctx)
 	if (fam == 6 && daddr6[12] == 0 && daddr6[13] == 0 &&
 	    daddr6[14] == 0 && daddr6[15] == 1 && daddr6[0] == 0) {
 		if (dp == 53) {
-			struct ng_port_owner po = { .uid = uid, .ts_ns = ktime_ns() };
+			struct ng_port_owner po = port_owner(uid);
 			u32 pkey = sp;
 			map_update(&dns_port, &pkey, &po, 0);
 		}

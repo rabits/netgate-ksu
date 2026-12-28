@@ -148,6 +148,10 @@ int main(int argc, char **argv)
 	g_d.no_radio = 1;
 	g_d.start_ms = now_ms() - 3723000;
 	g_d.attach_mask = 31;
+	if (getenv("UI_BOOT_EARLY")) { /* the Magisk boot: no settings shadow */
+		g_d.boot_early = 1;
+		snprintf(g_d.root, sizeof g_d.root, "magisk");
+	}
 	if (pol_load(argv[1]) < 0) {
 		fprintf(stderr, "policy load failed\n");
 		return 1;

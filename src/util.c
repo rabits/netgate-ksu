@@ -120,6 +120,36 @@ long long now_ns(void)
 	return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+/* Possible CPUs: a per-CPU map returns one value per possible CPU, so a
+ * buffer for a lookup needs this many. The list may be a range or several
+ * ("0-7", "0-3,5"): the highest number + 1. Unreadable: 1024, room for any
+ * phone (too small would let the kernel write past the buffer). */
+int ng_possible_cpus(void)
+{
+	static int n;
+	char *b;
+	size_t l;
+	if (n)
+		return n;
+	n = 1024;
+	if (read_file("/sys/devices/system/cpu/possible", &b, &l) == 0) {
+		long v = -1, max = -1;
+		for (size_t i = 0; i <= l; i++) {
+			if (i < l && b[i] >= '0' && b[i] <= '9') {
+				v = (v < 0 ? 0 : v * 10) + (b[i] - '0');
+				continue;
+			}
+			if (v > max)
+				max = v;
+			v = -1;
+		}
+		free(b);
+		if (max >= 0 && max < 4096)
+			n = (int)max + 1;
+	}
+	return n;
+}
+
 int read_file(const char *path, char **out, size_t *len)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);

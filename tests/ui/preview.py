@@ -23,7 +23,7 @@ WEB = ROOT / "webroot"
 
 def build(tmp: Path) -> Path:
     exe = tmp / "uiserve"
-    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util", "persist", "netdns", "viz", "comp"]
+    src = ["pol", "plane", "dns", "mon", "hist", "fw", "route", "json", "util", "persist", "netdns", "viz", "comp", "netdpatch"]
     cmd = ["cc", "-D_GNU_SOURCE", "-O1", "-g", "-w",
            f"-I{ROOT}/src", f"-I{ROOT}/bpf", f"-I{ROOT}/tests/unit",
            f'-DNG_RUNDIR="{tmp}"', f'-DNG_PACKAGES_LIST="{HERE}/packages.list"',
@@ -35,10 +35,11 @@ def build(tmp: Path) -> Path:
 
 
 class Backend:
-    def __init__(self, exe: Path, tmp: Path):
+    def __init__(self, exe: Path, tmp: Path, env=None):
         pol = tmp / "policy.json"
         shutil.copy(HERE / "policy.json", pol)
-        self.p = subprocess.Popen([str(exe), str(pol)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen([str(exe), str(pol)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env={**os.environ, **(env or {})})
         self.lock = threading.Lock()
 
     def call(self, method: str, body: bytes) -> bytes:
@@ -432,6 +433,48 @@ def flow_rules(x: Ctx):
     c.shot(out / "8_app_long.png")
 
 
+def flow_boot(x: Ctx):
+    """Boot-time root (Magisk, UI_BOOT_EARLY): the boot card stands where the
+    settings shadow is, with what came of the netd overlay"""
+    c, out, print, expect, wait, text, click = x.c, x.out, x.print, x.expect, x.wait, x.text, x.click
+    rundir = x.rundir
+    print("[early boot]")
+    expect(text("#shadowTitle") == "Boot", "the shadow card is the boot card")
+    expect("magisk" in text("#shadowHint"), "it names the root manager")
+    expect("airplane mode" not in text("#radioHint"), "the radios card does not promise an airplane boot")
+    dots = lambda: c.js("[...document.querySelectorAll('#bindDots .bdot')].map(e => e.querySelector('.dot').className + '|' + e.innerText)")
+    d = dots()
+    expect(bool(d) and d[0] == "dot ok|firewall starts with the system", "firewall dot")
+    expect(len(d) == 1, "no netd dot before the overlay was tried")
+    for rec, want in (("none install 2026-12-27 10:00:00: not recognized: 1 of the 3 templates of profile honor (another netd build)",
+                       "dot off|no netd overlay"),
+                      ("overlay boot 2026-12-27 10:00:00: patched: profile honor, 3 templates, 3 bytes changed",
+                       "dot warn|netd overlay pending"),
+                      ("error install 2026-12-27 10:00:00: cannot read /system/bin/netd",
+                       "dot err|netd overlay failed")):
+        (rundir / "netd_overlay").write_text(rec + "\n")
+        c.js("loadStatus()"); wait(0.5)
+        d = dots()
+        expect(len(d) == 2 and d[1] == want, f"netd record '{rec.split()[0]}' shows {want.split('|')[1]}")
+        if want.startswith("dot off"):
+            tip = c.js("document.querySelectorAll('#bindDots .dot')[1].title")
+            expect("1 of the 3 templates" in tip, "the reason is in its tooltip")
+    c.shot(out / "8_boot_early.png")
+
+    print("[BOOT_MODE flag]")
+    c.js("""window._sets = []; window._ctl0 = ctl;
+      ctl = async (m, b) => m === 'flags' ? {ok: true, flags: {BOOT_MODE: 'auto', AUTO_START: '1', WEBUI_ACTIVITY: 'io.github.a13e300.ksuwebui/.WebUIActivity'}}
+        : m === 'flags.set' ? (window._sets.push(b), {ok: true}) : window._ctl0(m, b);""")
+    click("nav button[data-tab=settings]"); wait()
+    expect(c.js("document.getElementById('selBootMode')?.value") == "auto", "BOOT_MODE is a select at its value")
+    expect(c.js("document.querySelectorAll('#confFlags input[type=checkbox]').length") == 1, "only 0/1 flags are switches")
+    expect("ksuwebui" in text("#confFlags"), "a value of its own is shown as it is")
+    c.js("const s = document.getElementById('selBootMode'); s.value = 'late'; s.onchange()"); wait(0.3)
+    expect(c.js("JSON.stringify(window._sets)") == '[{"key":"BOOT_MODE","value":"late"}]', "choosing writes the flag")
+    ov = c.js(OVERFLOW)
+    expect(not ov, "nothing leaves its card on the settings page " + " ".join(ov or []))
+
+
 def check(tmp: Path, out: Path) -> int:
     """The flows do not depend on each other: each gets its own backend (the
     run folder is compiled in, so its own build too) and browser, and they run
@@ -441,10 +484,11 @@ def check(tmp: Path, out: Path) -> int:
     def run(flow):
         d = tmp / flow.__name__
         d.mkdir()
-        be = Backend(build(d), d)
+        be = Backend(build(d), d, {"UI_BOOT_EARLY": "1"} if flow is flow_boot else None)
         httpd = serve(be, 0)
         c = Chrome(d / "chrome")
         x = Ctx(c, out)
+        x.rundir = d
         try:
             c.open(f"http://127.0.0.1:{httpd.server_address[1]}/?t=preview")
             x.wait(1.5)
@@ -462,7 +506,7 @@ def check(tmp: Path, out: Path) -> int:
         return x
 
     with ThreadPoolExecutor() as ex:
-        done = list(ex.map(run, (flow_apps, flow_monitor, flow_rules)))
+        done = list(ex.map(run, (flow_apps, flow_monitor, flow_rules, flow_boot)))
     print("\n".join(l for x in done for l in x.lines))
     fails = [f for x in done for f in x.fails]
     print(f"screenshots: {out}")

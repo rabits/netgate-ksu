@@ -80,6 +80,7 @@ void ng_log(const char *fmt, ...);
 long long now_ms(void);   /* wall clock */
 long long now_ns(void);   /* CLOCK_MONOTONIC == bpf_ktime_get_ns */
 int read_file(const char *path, char **out, size_t *len);
+int ng_possible_cpus(void); /* values in a per-CPU map ("0-7" -> 8) */
 int write_file_atomic(const char *path, const char *buf, size_t len);
 int stop_daemon(const char *pidfile, const char *comm, int timeout_ms);
 const char *ip4str(uint32_t raw_net, char out[16]);      /* raw s_addr */
@@ -475,6 +476,7 @@ int  ng_write_atomic_at(const char *dir, const char *name, const void *buf,
                         size_t len, int uid, int gid, int mode);
 int  conf_flag(const char *key, int dflt);
 void radio_redrive(void);
+void radio_monitor_only(void); /* no boot restore: the radios are Android's */
 
 /* ---------- persist.c ---------- */
 void persist_set_paths(const char *users, const char *pdir, const char *preal,
@@ -498,6 +500,15 @@ int  api_http_drain(void);
 void api_stop(void);
 int  ctl_run(const char *sockpath, const char *method, const char *body);
 
+/* ---------- netdpatch.c ---------- */
+#define NG_NETD_STATE NG_RUNDIR "/netd_overlay" /* what install/boot made of netd */
+enum { NP_ERROR = 0, NP_STOCK = 1, NP_PATCHED = 2, NP_UNKNOWN = 3 }; /* image state */
+enum { NPR_OK = 0, NPR_UNKNOWN = 1, NPR_ERROR = 2 };                /* exit codes */
+/* write the overlay of netd `in` to `out` (NULL: only check); msg says why */
+int  ng_netd_patch(const char *in, const char *out, char *msg, size_t mn);
+int  ng_netd_classify(const char *path, char *profile, size_t pn);
+void netd_status_json(sbuf *o);
+
 /* ---------- route.c ---------- */
 typedef struct {
 	const char *policy_path;
@@ -507,6 +518,8 @@ typedef struct {
 	int anchor_fails;
 	int panic_airplane;
 	int no_radio;
+	int boot_early;     /* root came with the boot: no airplane-first boot */
+	char root[16];      /* root manager the scripts found (magisk / ksu) */
 	char bpf_err[128];
 } daemon_state;
 extern daemon_state g_d;

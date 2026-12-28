@@ -89,6 +89,9 @@ _hosts { display: block; }
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
 .dot.ok, .dot.act { background: var(--ok); box-shadow: 0 0 5px var(--ok); }
 .dot.off { background: #44506a; }
+.dot.warn { background: var(--warn); }
+.flagval { min-width: 0; max-width: 55%; overflow-wrap: anywhere; text-align: right; }
+.dot.err { background: var(--err); box-shadow: 0 0 5px var(--err); }
 .badge.acc { background: #1c3a5e; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chip { background: #101725; border: 1px solid var(--line); border-radius: 14px; padding: 3px 8px; font-size: .78rem; }
