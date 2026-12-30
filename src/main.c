@@ -51,13 +51,13 @@ static void sync_gate_fds(int ep)
 	add_fd(ep, dns_gate_fd6());
 	add_fd(ep, dns_gate_tcp_fd());
 	add_fd(ep, dns_gate_tcp6_fd());
-	for (int i = 0; i < NG_MAX_UPSTREAM; i++)
+	for (int i = 0; i < NG_UP_SLOTS; i++)
 		add_fd(ep, dns_upstream_fd(i));
 }
 
 static int dns_upstream_idx(int fd)
 {
-	for (int i = 0; i < NG_MAX_UPSTREAM; i++)
+	for (int i = 0; i < NG_UP_SLOTS; i++)
 		if (dns_upstream_fd(i) == fd)
 			return i;
 	return -1;
@@ -159,6 +159,8 @@ static int cmd_serve(void)
 	struct epoll_event evs[32];
 	while (!g_stop) {
 		sync_gate_fds(ep);
+		/* lookups may wait for the resolver dump: wake when it has output */
+		add_fd(ep, netdns_fd());
 		int got = epoll_wait(ep, evs, 32, 250);
 		for (int i = 0; i < got; i++) {
 			int fd = evs[i].data.fd;
@@ -183,6 +185,8 @@ static int cmd_serve(void)
 				persist_on_event();
 			} else if (fd == comp_fd()) {
 				comp_on_event();
+			} else if (fd == netdns_fd()) {
+				/* read by netdns_tick below */
 			} else {
 				int idx = dns_upstream_idx(fd);
 				if (idx >= 0)

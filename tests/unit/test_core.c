@@ -132,8 +132,8 @@ static void srv_serve(void)
 	sendto(srv_fd, r, o, 0, (void *)&from, fl);
 }
 
-/* ---------------- uid attribution hook ---------------- */
-static struct { uint16_t port; uint32_t uid; } portmap[64];
+/* ---------------- uid / network attribution hooks ---------------- */
+static struct { uint16_t port; uint32_t uid, netid; } portmap[64];
 static int n_portmap;
 static uint32_t test_uid_of_port(uint16_t p)
 {
@@ -142,11 +142,55 @@ static uint32_t test_uid_of_port(uint16_t p)
 			return portmap[i].uid;
 	return NG_UID_NONE;
 }
+static uint32_t test_netid_of_port(uint16_t p)
+{
+	for (int i = 0; i < n_portmap; i++)
+		if (portmap[i].port == p)
+			return portmap[i].netid;
+	return 0;
+}
+static uint32_t next_netid; /* the network the next client's lookups name */
 static void map_port(uint16_t p, uint32_t uid)
 {
 	portmap[n_portmap % 64].port = p;
 	portmap[n_portmap % 64].uid = uid;
+	portmap[n_portmap % 64].netid = next_netid;
 	n_portmap++;
+}
+
+/* the host may not SO_MARK: remember what the gate asked for */
+static uint32_t marked[32];
+static int n_marked;
+static int test_mark_socket(int fd, uint32_t netid)
+{
+	(void)fd;
+	marked[n_marked++ % 32] = netid;
+	return 0;
+}
+static int was_marked(uint32_t netid)
+{
+	for (int i = 0; i < n_marked && i < 32; i++)
+		if (marked[i] == netid)
+			return 1;
+	return 0;
+}
+
+/* a mobile carrier's resolver: no name of the home network exists there */
+static int car_fd = -1, car_queries;
+static uint16_t car_port;
+static void car_serve(void)
+{
+	uint8_t q[600];
+	struct sockaddr_in from;
+	socklen_t fl = sizeof from;
+	ssize_t n = recvfrom(car_fd, q, sizeof q, 0, (void *)&from, &fl);
+	if (n < 17)
+		return;
+	car_queries++;
+	q[2] = 0x81;
+	q[3] = 0x83; /* NXDOMAIN */
+	memset(q + 6, 0, 6);
+	sendto(car_fd, q, (size_t)n, 0, (void *)&from, fl);
 }
 
 /* ---------------- loop driver ---------------- */
@@ -154,16 +198,18 @@ static uint16_t gate_port;
 
 static void pump_once(int extra_fd, int timeout_ms)
 {
-	struct pollfd pf[6];
+	struct pollfd pf[5 + NG_UP_SLOTS];
 	int n = 0;
-	int fds[5] = { dns_gate_fd4(), dns_gate_tcp_fd(), dns_upstream_fd(0), srv_fd, extra_fd };
-	for (int i = 0; i < 5; i++)
-		if (fds[i] >= 0) {
-			pf[n].fd = fds[i];
+	int fds[5] = { dns_gate_fd4(), dns_gate_tcp_fd(), srv_fd, car_fd, extra_fd };
+	for (int i = 0; i < 5 + NG_UP_SLOTS; i++) {
+		int fd = i < 5 ? fds[i] : dns_upstream_fd(i - 5);
+		if (fd >= 0) {
+			pf[n].fd = fd;
 			pf[n].events = POLLIN;
 			pf[n].revents = 0;
 			n++;
 		}
+	}
 	poll(pf, (nfds_t)n, timeout_ms);
 	for (int i = 0; i < n; i++) {
 		if (!(pf[i].revents & POLLIN))
@@ -173,10 +219,16 @@ static void pump_once(int extra_fd, int timeout_ms)
 			dns_gate_handle_udp(fd, 4);
 		else if (fd == dns_gate_tcp_fd())
 			dns_gate_handle_tcp(fd);
-		else if (fd == dns_upstream_fd(0))
-			dns_upstream_readable(0);
 		else if (fd == srv_fd)
 			srv_serve();
+		else if (fd == car_fd)
+			car_serve();
+		else /* an upstream socket, if it is still the one polled */
+			for (int k = 0; k < NG_UP_SLOTS; k++)
+				if (dns_upstream_fd(k) == fd) {
+					dns_upstream_readable(k);
+					break;
+				}
 	}
 	dns_tick();
 }
@@ -774,6 +826,8 @@ int main(int argc, char **argv)
 		OUTDIR = argv[1];
 	ng_quiet = getenv("NG_VERBOSE") ? 0 : 1;
 	dns_uid_of_port = test_uid_of_port;
+	dns_netid_of_port = test_netid_of_port;
+	dns_mark_socket = test_mark_socket;
 	fw_sh = fake_sh;
 
 	char pol_path[512], hist_path[512];
@@ -791,6 +845,13 @@ int main(int argc, char **argv)
 	socklen_t sl = sizeof sa;
 	getsockname(srv_fd, (void *)&sa, &sl);
 	srv_port = ntohs(sa.sin_port);
+	car_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	struct sockaddr_in ca = { .sin_family = AF_INET };
+	inet_pton(AF_INET, "127.0.0.1", &ca.sin_addr);
+	bind(car_fd, (void *)&ca, sizeof ca);
+	sl = sizeof ca;
+	getsockname(car_fd, (void *)&ca, &sl);
+	car_port = ntohs(ca.sin_port);
 
 	char polj[4096];
 	snprintf(polj, sizeof polj,
@@ -1403,6 +1464,164 @@ int main(int argc, char **argv)
 		snprintf(body, sizeof body, "{\"upstream_dns\":[\"127.0.0.1:%u\"]}", srv_port);
 		js = api("config.set", body, NULL);
 		free(js);
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 0, "original upstream restored");
+	}
+
+	printf("[lookups are answered by their own network]\n");
+	{
+		/* as the phone prints it: Wi-Fi, an IMS network, mobile data */
+		static const char dump[] =
+			"NetId: 209\n"
+			"  DnsEvent subsampling map: 7:110 2:110 0:400 default:8\n"
+			"  DNS servers: # IP (total, successes, errors, timeouts, internal errors, RTT avg, last sample)\n"
+			"    192.168.21.1 (13, 13, 0, 0, 0, 39ms, 83s)\n"
+			"  Interface names: [wlan0]\n"
+			"  search domains: psa\n"
+			"  Server statistics: (total, RTT avg, {rcode:counts}, last update)\n"
+			"    over UDP\n"
+			"      192.168.21.1:53 (13, 39ms, [NOERROR:11 NXDOMAIN:2 ], 83s) score{99.6}\n"
+			"\n"
+			"NetId: 207\n"
+			"  No DNS servers defined\n"
+			"  Interface names: []\n"
+			"\n"
+			"NetId: 206\n"
+			"  DNS servers: # IP (total, successes, errors, timeouts, internal errors, RTT avg, last sample)\n"
+			"    fd00:976a::9 <no data>\n"
+			"    fe80::1%rmnet_data6 <no data>\n"
+			"    fd00:976a::10 <no data>\n"
+			"  Interface names: [rmnet_data6]\n";
+		ng_net nn[8];
+		int k = netdns_parse_nets(dump, nn, 8);
+		CHECK(k == 3 && nn[0].netid == 209 && nn[0].n == 1 && !strcmp(nn[0].srv[0], "192.168.21.1"),
+		      "Wi-Fi network and its server (%d)", k);
+		CHECK(k == 3 && nn[1].netid == 207 && nn[1].n == 0, "a network without servers is listed");
+		CHECK(k == 3 && nn[2].netid == 206 && nn[2].n == 2 && !strcmp(nn[2].srv[0], "fd00:976a::9") &&
+		      !strcmp(nn[2].srv[1], "fd00:976a::10"), "mobile network, scoped link-local skipped");
+		CHECK(netdns_parse_nets(dump, nn, 2) == 2, "no more networks than there is room for");
+
+		/* The gate takes the mobile network for the default one (it did for
+		 * two seconds after Wi-Fi came back): its list is the carrier's. */
+		char body[200], car[1][64];
+		snprintf(car[0], sizeof car[0], "127.0.0.1:%u", car_port);
+		js = api("config.set", "{\"upstream_dns\":[\"127.0.0.1:9\"],\"upstream_network\":true}", NULL);
+		free(js);
+		netdns_set_for_test("rmnet_data3", car, 1);
+		memset(nn, 0, sizeof nn);
+		nn[0].netid = 209; /* Wi-Fi: the home resolver */
+		nn[0].n = 1;
+		snprintf(nn[0].srv[0], sizeof nn[0].srv[0], "127.0.0.1:%u", srv_port);
+		nn[1].netid = 206; /* mobile data */
+		nn[1].n = 1;
+		snprintf(nn[1].srv[0], sizeof nn[1].srv[0], "%s", car[0]);
+		nn[2].netid = 207; /* IMS: no servers */
+		netdns_nets_for_test(nn, 3);
+		js = api("status", NULL, "status_nets");
+		snprintf(body, sizeof body, "\"nets\":[{\"netid\":209,\"dns\":[\"127.0.0.1:%u\"]},"
+		         "{\"netid\":206,\"dns\":[\"127.0.0.1:%u\"]}]", srv_port, car_port);
+		CHECK(strstr(js, body) && strstr(js, "\"net_iface\":\"rmnet_data3\""),
+		      "status lists the networks with servers");
+		free(js);
+
+		int sb = srv_queries, cb = car_queries;
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 3 && car_queries == cb + 1 && srv_queries == sb,
+		      "a lookup without a network: the default list (rcode %u)", r.rcode);
+		next_netid = 209;
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 0 && r.an == 1 && srv_queries == sb + 1 && car_queries == cb + 1,
+		      "a lookup made on Wi-Fi: Wi-Fi's server, not the carrier's answer (rcode %u)", r.rcode);
+		CHECK(was_marked(209), "its upstream socket is marked for that network");
+		CHECK(dns_upstream_fd(NG_MAX_UPSTREAM) >= 0, "the network has sockets of its own");
+		next_netid = 206;
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 3 && car_queries == cb + 2 && srv_queries == sb + 1,
+		      "the same name on mobile data: the carrier says no (rcode %u)", r.rcode);
+		next_netid = 209;
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 0 && srv_queries == sb + 1 && car_queries == cb + 2,
+		      "back on Wi-Fi: its own cache, the carrier's \"no\" stayed with mobile");
+		r = query(10101, "api.example.com", 1, 3000);
+		v = row4(10101, "93.184.216.35");
+		CHECK(r.got && r.rcode == 0 && v && v->action == NG_ACT_ALLOW && v->rule_id == 7,
+		      "host rules learn from a network's own answer");
+		next_netid = 207;
+		cb = car_queries;
+		r = query(10102, "example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 3 && car_queries == cb,
+		      "a network without servers: the default list (and its cache)");
+
+		/* a network netd has just made: the dump tells its servers */
+		next_netid = 300;
+		sb = srv_queries;
+		cb = car_queries;
+		int c = cli_open(10102);
+		cli_send(c, "v6.example.com", 28);
+		r = cli_wait(c, 400);
+		CHECK(!r.got && srv_queries == sb && car_queries == cb,
+		      "unknown network: held, nobody is asked");
+		nn[2].netid = 300;
+		nn[2].n = 1;
+		snprintf(nn[2].srv[0], sizeof nn[2].srv[0], "127.0.0.1:%u", srv_port);
+		netdns_nets_for_test(nn, 3);
+		r = cli_wait(c, 1000);
+		CHECK(r.got && r.rcode == 0 && r.an == 1 && srv_queries == sb + 1 && car_queries == cb,
+		      "answered by its servers once the dump has them");
+		close(c);
+
+		/* a dump begun after the lookup came has no such network */
+		next_netid = 301;
+		cb = car_queries;
+		c = cli_open(10102);
+		cli_send(c, "nowhere.example.com", 1);
+		r = cli_wait(c, 300);
+		CHECK(!r.got && car_queries == cb, "held while the dump is on its way");
+		netdns_nets_for_test(nn, 3);
+		r = cli_wait(c, 1000);
+		CHECK(r.got && r.rcode == 3 && car_queries == cb + 1, "not a network of the resolver: the default list");
+		close(c);
+		cb = car_queries;
+		r = query(10102, "nowhere2.example.com", 1, 600);
+		CHECK(r.got && car_queries == cb + 1, "and the next lookup naming it is not held again");
+
+		/* nothing of the network can be sent to from the gate (a VPN's
+		 * servers): 255.255.255.255 refuses a socket without SO_BROADCAST */
+		nn[2].netid = 400;
+		snprintf(nn[2].srv[0], sizeof nn[2].srv[0], "255.255.255.255");
+		netdns_nets_for_test(nn, 3);
+		next_netid = 400;
+		cb = car_queries;
+		r = query(10102, "vpn.example.com", 1, 3000);
+		CHECK(r.got && r.rcode == 3 && car_queries == cb + 1,
+		      "no way to a network's servers: the default list answers (rcode %u)", r.rcode);
+
+		/* the Wi-Fi network is gone: its sockets close */
+		int wifi_fd = dns_upstream_fd(NG_MAX_UPSTREAM);
+		netdns_nets_for_test(nn + 1, 1); /* mobile data alone */
+		js = api("status", NULL, NULL);
+		CHECK(!strstr(js, "\"netid\":209") && strstr(js, "\"netid\":206"), "a network that left is forgotten");
+		free(js);
+		int open_slots = 0;
+		for (int i = NG_MAX_UPSTREAM; i < NG_UP_SLOTS; i++)
+			open_slots += dns_upstream_fd(i) >= 0;
+		CHECK(wifi_fd >= 0 && open_slots == 1, "its sockets are closed (%d left)", open_slots);
+
+		/* box off: every lookup uses the list again */
+		next_netid = 206;
+		snprintf(body, sizeof body, "{\"upstream_dns\":[\"127.0.0.1:%u\"],\"upstream_network\":false}", srv_port);
+		js = api("config.set", body, NULL);
+		free(js);
+		sb = srv_queries;
+		r = query(10102, "example.com", 28, 3000);
+		CHECK(r.got && srv_queries == sb + 1, "upstream_network off: the list, whatever the network");
+		netdns_nets_for_test(NULL, 0);
+		netdns_set_for_test("", NULL, 0);
+		open_slots = 0;
+		for (int i = NG_MAX_UPSTREAM; i < NG_UP_SLOTS; i++)
+			open_slots += dns_upstream_fd(i) >= 0;
+		CHECK(open_slots == 0 && dns_upstream_fd(0) >= 0, "only the list's sockets are left");
+		next_netid = 0;
 		r = query(10102, "example.com", 1, 3000);
 		CHECK(r.got && r.rcode == 0, "original upstream restored");
 	}

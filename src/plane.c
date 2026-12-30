@@ -265,6 +265,22 @@ static void install_learn(const learn_e *e)
 	        NG_ACT_ALLOW, e->expires_ms);
 }
 
+static void upstream_row(const char *srv, void *ctx)
+{
+	(void)ctx;
+	char ipb[64];
+	snprintf(ipb, sizeof ipb, "%s", srv);
+	char *cl = strchr(ipb, ':');
+	if (cl && !strchr(cl + 1, ':'))
+		*cl = 0; /* v4 "ip:port"; bare v6 keeps its colons */
+	struct in_addr a4;
+	struct in6_addr a6;
+	if (inet_pton(AF_INET, ipb, &a4) == 1)
+		put_row(NG_UID_ANY, 4, &a4, 0, 53, 0, NG_ACT_ALLOW, 0);
+	else if (inet_pton(AF_INET6, ipb, &a6) == 1)
+		put_row(NG_UID_ANY, 6, &a6, 0, 53, 0, NG_ACT_ALLOW, 0);
+}
+
 void pol_apply_bpf(void)
 {
 	for (int m = 0; m < N_TMAP; m++)
@@ -272,24 +288,11 @@ void pol_apply_bpf(void)
 	g_applying = 1;
 	bp_set_flags();
 
-	/* gate upstreams: port 53 only. The gate's own sockets are exempt by
-	 * cookie anyway; an any-port row here would let every app talk DoH to
-	 * 8.8.8.8:443 past the gate (FINDINGS #5). */
-	const char (*ul)[64];
-	int un = ng_upstreams(&ul);
-	for (int i = 0; i < un; i++) {
-		char ipb[64];
-		snprintf(ipb, sizeof ipb, "%s", ul[i]);
-		char *cl = strchr(ipb, ':');
-		if (cl && !strchr(cl + 1, ':'))
-			*cl = 0; /* v4 "ip:port"; bare v6 keeps its colons */
-		struct in_addr a4;
-		struct in6_addr a6;
-		if (inet_pton(AF_INET, ipb, &a4) == 1)
-			put_row(NG_UID_ANY, 4, &a4, 0, 53, 0, NG_ACT_ALLOW, 0);
-		else if (inet_pton(AF_INET6, ipb, &a6) == 1)
-			put_row(NG_UID_ANY, 6, &a6, 0, 53, 0, NG_ACT_ALLOW, 0);
-	}
+	/* gate upstreams (the default list and every network's own servers):
+	 * port 53 only. The gate's own sockets are exempt by cookie anyway; an
+	 * any-port row here would let every app talk DoH to 8.8.8.8:443 past
+	 * the gate (FINDINGS #5). */
+	ng_upstreams_each(upstream_row, NULL);
 
 	/* app modes */
 	for (int i = 0; i < g_pol.n_apps; i++) {

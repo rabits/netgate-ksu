@@ -61,6 +61,8 @@ static inline int ng_same_app(uint32_t uid, uint32_t app_id)
 }
 
 #define NG_MAX_UPSTREAM 4
+#define NG_DNS_NETS     4   /* networks the gate holds own upstream sockets for */
+#define NG_UP_SLOTS     (NG_MAX_UPSTREAM * (1 + NG_DNS_NETS))
 #define NG_MAX_APPS     1024
 #define NG_MAX_HOSTS_PER_APP 512
 #define NG_MAX_IPRULES  2048
@@ -273,6 +275,7 @@ int  bp_xt_ready(void);                        /* xt matchers loaded */
 int  dns_gate_start(const char *bind4, int port);      /* loopback udp+tcp */
 void dns_gate_stop(void);
 int  dns_upstream_sync(void);   /* follow ng_upstreams(); 1 if it changed */
+void dns_nets_sync(void);       /* follow the networks' own servers (netdns.c) */
 int  dns_gate_fd4(void);
 int  dns_gate_fd6(void);
 int  dns_gate_tcp_fd(void);
@@ -322,14 +325,28 @@ void viz_json(sbuf *o, long long t0, long long t1, uint32_t uid_filter,
 void viz_set_gate_lookup(int (*fn)(uint64_t));
 
 /* ---------- netdns.c ---------- */
-int  ng_upstreams(const char (**list)[64]); /* effective gate upstreams */
+/* one network netd resolves for, and the servers it was given */
+typedef struct {
+	uint32_t netid;
+	int n;
+	char srv[NG_MAX_UPSTREAM][64];
+} ng_net;
+int  ng_upstreams(const char (**list)[64]); /* effective default upstreams */
+void ng_upstreams_each(void (*cb)(const char *srv, void *ctx), void *ctx);
+                                             /* those and every network's own */
 void netdns_tick(long long now);             /* route probe + async dumpsys */
+int  netdns_fd(void);                        /* the dump's pipe or -1 */
 void netdns_kick(void);                      /* setting turned on: look now */
 int  netdns_pending(void);                   /* the network's servers are being
                                                 looked up; asking hurries it */
+int  netdns_net(uint32_t netid, const char (**list)[64]); /* its servers, 0 none */
+int  netdns_of(uint32_t netid, long long since_ms, const char (**list)[64],
+               int *pending);                /* same for a lookup; may ask for a dump */
 void netdns_json(sbuf *o);                   /* fields inside "dns":{...} */
 int  netdns_parse(const char *dump, const char *iface, char out[][64], int max);
+int  netdns_parse_nets(const char *dump, ng_net out[], int max);
 void netdns_set_for_test(const char *iface, char srv[][64], int n);
+void netdns_nets_for_test(const ng_net *nn, int n);
 void dns_prompt_decided(uint32_t prompt_id, int allow, uint32_t rule_id);
 const char *dns_last_error(void);
 const char *dns_verdict_name(int v);
@@ -338,8 +355,12 @@ typedef void (*dns_addr_cb)(const char *host, int fam, const uint8_t *addr,
                             long long ttl_left_s, void *ctx);
 void dns_cache_foreach(dns_addr_cb cb, void *ctx);
 void dns_stats_json(sbuf *o);
-/* test hook: resolve uid of a gate client port (default: dns_port map) */
+/* test hooks: uid and network (netId, 0 none) of a gate client port
+ * (default: the dns_port map the egress hook fills) */
 extern uint32_t (*dns_uid_of_port)(uint16_t port);
+extern uint32_t (*dns_netid_of_port)(uint16_t port);
+/* test hook: mark an upstream socket for its network (default: SO_MARK) */
+extern int (*dns_mark_socket)(int fd, uint32_t netid);
 
 /* ---------- mon.c ---------- */
 typedef struct {

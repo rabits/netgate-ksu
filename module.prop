@@ -1,7 +1,7 @@
 id=netgate_ksu
 name=NetGate Firewall
-version=v3.3.0
-versionCode=8
+version=v3.3.1
+versionCode=9
 author=Rabit (@rabits)
 description=Default-deny firewall for Magic V5 (KernelSU late-load, airplane-persisted) and Magisk phones (Galaxy S22): eBPF connect/egress policy + DNS gate + iptables net, netd-override overlay, monitor + WebUI. Loaded by BakaSU after GhostLock late-load, or by Magisk at boot.
 webuiIcon=webroot/icon.svg

@@ -23,6 +23,17 @@
  * lookups for a moment instead of sending them to the fallback: apps ask the
  * instant a network is up, a public server answers "no such name" for a name
  * of the local network, and netd keeps that answer while the network lasts.
+ *
+ * That default network is only what a lookup without a network gets. netd
+ * resolves per network and marks each resolver socket with the netId; the
+ * egress hook hands the mark to the gate (dns_port), and netdns_of() gives
+ * the servers of that very network, from the same dump (every "NetId:"
+ * block). The route probe cannot stand in for it: it is a poll, so for up to
+ * two seconds after Wi-Fi came back it still named the mobile network (and
+ * it was seen to name one for a few seconds while lookups were still made on
+ * Wi-Fi). Either way a lookup made on Wi-Fi got the carrier's "no such name"
+ * for a local name, and netd kept that answer for as long as the carrier's
+ * SOA said.
  */
 #include "ng.h"
 #include <arpa/inet.h>
@@ -61,6 +72,22 @@ static long long kid_start;
 static char *kbuf;
 static size_t klen;
 static char err[96];
+
+/* every network of the last dump; lookups name theirs by netId */
+#define NETS_MAX   16
+#define ASK_MAX    8
+#define ABSENT_MS  30000          /* a netId no dump has: not asked again for this long */
+#define NETS_GAP_MS 300           /* between dumps made for lookups alone */
+#define ASK_KEEP_MS 8000          /* a lookup's wish for a dump lasts this long */
+static ng_net nets[NETS_MAX];
+static int nets_n;
+static long long nets_at;         /* when the dump they are from began */
+static long long nets_next;       /* no dump for a lookup before this */
+static struct { uint32_t netid; long long since; } asked[ASK_MAX];
+static int asked_n;               /* netIds lookups wait for */
+static struct { uint32_t netid; long long until; } absent[ASK_MAX];
+static int absent_i;
+static void start_dump(long long now);
 
 /* ---- effective upstream list ---- */
 
@@ -198,6 +225,181 @@ int netdns_parse(const char *dump, const char *iface, char out[][64], int max)
 	return n;
 }
 
+/* Every "NetId:" block of the dump with its servers (scoped link-local ones
+ * skipped, as above); a network without servers is listed with n = 0.
+ * Returns the number of networks. */
+int netdns_parse_nets(const char *dump, ng_net out[], int max)
+{
+	int cnt = 0, in_srv = 0;
+	ng_net *cur = NULL;
+	const char *p = dump;
+	while (p && *p) {
+		const char *e = strchr(p, '\n');
+		size_t l = e ? (size_t)(e - p) : strlen(p);
+		char line[512];
+		if (l >= sizeof line)
+			l = sizeof line - 1;
+		memcpy(line, p, l);
+		line[l] = 0;
+		p = e ? e + 1 : NULL;
+
+		const char *t = line + strspn(line, " ");
+		if (!strncmp(t, "NetId:", 6)) {
+			long id = strtol(t + 6, NULL, 10);
+			in_srv = 0;
+			cur = NULL;
+			if (id > 0 && id <= 0xffff && cnt < max) {
+				cur = &out[cnt++];
+				memset(cur, 0, sizeof *cur);
+				cur->netid = (uint32_t)id;
+			}
+			continue;
+		}
+		if (!cur)
+			continue;
+		if (strstr(t, "DNS servers:") == t) {
+			in_srv = 1;
+			continue;
+		}
+		if (!in_srv)
+			continue;
+		char tok[64];
+		size_t tl = strcspn(t, " (");
+		if (t - line < 4 || !tl || tl >= sizeof tok) {
+			in_srv = 0;
+			continue;
+		}
+		memcpy(tok, t, tl);
+		tok[tl] = 0;
+		if (strchr(tok, '%'))
+			continue;
+		if (!is_ip(tok)) {
+			in_srv = 0;
+			continue;
+		}
+		if (cur->n < NG_MAX_UPSTREAM)
+			snprintf(cur->srv[cur->n++], sizeof cur->srv[0], "%s", tok);
+	}
+	return cnt;
+}
+
+/* ---- the networks lookups come on ---- */
+
+static const ng_net *net_find(uint32_t netid)
+{
+	for (int i = 0; i < nets_n; i++)
+		if (nets[i].netid == netid)
+			return &nets[i];
+	return NULL;
+}
+
+/* the servers netd has for this network; 0 if none or not known */
+int netdns_net(uint32_t netid, const char (**list)[64])
+{
+	const ng_net *n = g_pol.upstream_network && netid ? net_find(netid) : NULL;
+	if (!n || !n->n)
+		return 0;
+	*list = (const char (*)[64])n->srv;
+	return n->n;
+}
+
+/* The servers for a lookup that came on network `netid` at since_ms.
+ * > 0: their count. 0: the network has none of its own and the default
+ * network's list serves the lookup, unless *pending is set: then a dump
+ * that can tell is on its way and the lookup should wait for it. */
+int netdns_of(uint32_t netid, long long since_ms, const char (**list)[64], int *pending)
+{
+	*pending = 0;
+	if (!netid || !g_pol.upstream_network)
+		return 0;
+	if (net_find(netid))
+		return netdns_net(netid, list);
+	if (nets_at >= since_ms)
+		return 0; /* a dump begun after the lookup came does not have it */
+	long long now = now_ms();
+	for (int i = 0; i < ASK_MAX; i++)
+		if (absent[i].netid == netid && absent[i].until > now)
+			return 0;
+	int k = 0;
+	while (k < asked_n && asked[k].netid != netid)
+		k++;
+	if (k == asked_n) {
+		if (asked_n == ASK_MAX)
+			return 0;
+		asked[asked_n].netid = netid;
+		asked[asked_n++].since = since_ms;
+	} else if (since_ms < asked[k].since) {
+		asked[k].since = since_ms;
+	}
+	hurry_at = now;
+	*pending = 1;
+	if (kid < 0 && now >= nets_next)
+		start_dump(now);
+	return 0;
+}
+
+static int same_nets(const ng_net *a, int an, const ng_net *b, int bn)
+{
+	if (an != bn)
+		return 0;
+	for (int i = 0; i < an; i++) {
+		if (a[i].netid != b[i].netid || a[i].n != b[i].n)
+			return 0;
+		for (int j = 0; j < a[i].n; j++)
+			if (strcmp(a[i].srv[j], b[i].srv[j]))
+				return 0;
+	}
+	return 1;
+}
+
+/* a dump (begun at `began`) lists these networks */
+static void nets_set(const ng_net *nn, int n, long long began)
+{
+	int same = same_nets(nn, n, nets, nets_n);
+	if (!same) {
+		if (n)
+			memcpy(nets, nn, (size_t)n * sizeof nets[0]);
+		nets_n = n;
+	}
+	nets_at = began;
+	/* what lookups asked for: found, or not there in a dump begun after
+	 * they came; a lookup that came later keeps asking */
+	long long now = now_ms();
+	int left = 0;
+	for (int i = 0; i < asked_n; i++) {
+		if (net_find(asked[i].netid))
+			continue;
+		if (asked[i].since > began) {
+			asked[left++] = asked[i];
+			continue;
+		}
+		absent[absent_i].netid = asked[i].netid;
+		absent[absent_i].until = now + ABSENT_MS;
+		absent_i = (absent_i + 1) % ASK_MAX;
+	}
+	asked_n = left;
+	if (same)
+		return;
+	/* the gate's sockets per network and their egress rows follow */
+	dns_nets_sync();
+	pol_apply_bpf();
+}
+
+/* every server the gate may forward to: the effective default list and
+ * each network's own (plane.c opens port 53 to them) */
+void ng_upstreams_each(void (*cb)(const char *srv, void *ctx), void *ctx)
+{
+	const char (*l)[64];
+	int n = ng_upstreams(&l);
+	for (int i = 0; i < n; i++)
+		cb(l[i], ctx);
+	if (!g_pol.upstream_network)
+		return;
+	for (int i = 0; i < nets_n; i++)
+		for (int j = 0; j < nets[i].n; j++)
+			cb(nets[i].srv[j], ctx);
+}
+
 /* ---- route probe ---- */
 
 static int probe(char *ifn, size_t ifl, char *src, size_t sl)
@@ -289,9 +491,23 @@ static void dump_failed(long long now)
 static void dump_done(void)
 {
 	char srv[NG_MAX_UPSTREAM][64];
-	int n = kbuf ? netdns_parse(kbuf, cur_if, srv, NG_MAX_UPSTREAM) : -1;
+	ng_net nn[NETS_MAX];
+	long long began = kid_start;
+	int have = kbuf != NULL;
+	int nn_n = have ? netdns_parse_nets(kbuf, nn, NETS_MAX) : 0;
+	int n = have && cur_if[0] ? netdns_parse(kbuf, cur_if, srv, NG_MAX_UPSTREAM) : -1;
 	reap();
 	last_dump = now_ms();
+	nets_next = last_dump + NETS_GAP_MS;
+	if (have)
+		nets_set(nn, nn_n, began);
+	if (!cur_if[0])
+		return; /* made for a lookup's network alone */
+	if (n <= 0 && !want && !settled) {
+		/* such a dump found the default network gone from the resolver */
+		want = 1;
+		try_since = last_dump;
+	}
 	if (n > 0) {
 		err[0] = 0;
 		want = 0;
@@ -337,7 +553,9 @@ static void drain(long long now)
 		snprintf(err, sizeof err, "dumpsys dnsresolver timed out");
 		reap();
 		last_dump = now;
-		dump_failed(now);
+		nets_next = now + NETS_GAP_MS;
+		if (want && cur_if[0])
+			dump_failed(now);
 	}
 }
 
@@ -348,7 +566,9 @@ static void start_dump(long long now)
 	if (pid < 0) {
 		snprintf(err, sizeof err, "cannot run dumpsys: %s", strerror(errno));
 		last_dump = now;
-		dump_failed(now);
+		nets_next = now + NETS_GAP_MS;
+		if (want && cur_if[0])
+			dump_failed(now);
 		return;
 	}
 	kid = pid;
@@ -377,8 +597,8 @@ static void look(long long now)
 			ng_log("netdns: no default network");
 		cur_if[0] = cur_src[0] = 0;
 		snprintf(err, sizeof err, "no default network");
-		if (kid > 0)
-			reap();
+		if (kid > 0 && !asked_n)
+			reap(); /* unless a lookup waits for its own network */
 		want = 0;
 		set_net(NULL, 0);
 	} else if (strcmp(ifn, cur_if) || strcmp(src, cur_src)) {
@@ -425,6 +645,12 @@ void netdns_tick(long long now)
 		}
 		cur_if[0] = cur_src[0] = 0;
 		err[0] = 0;
+		asked_n = 0;
+		if (nets_n) {
+			nets_n = 0;
+			dns_nets_sync();
+			pol_apply_bpf();
+		}
 		return;
 	}
 	if (now - last_probe >= PROBE_EVERY_MS)
@@ -433,8 +659,26 @@ void netdns_tick(long long now)
 		want = 1;
 		try_since = now;
 	}
-	if (want && cur_if[0] && kid < 0 && now >= next_try)
+	/* lookups stop waiting after HOLD_MS; a dump that never comes (dumpsys
+	 * broken) must not be asked for on their behalf forever */
+	int left = 0;
+	for (int i = 0; i < asked_n; i++)
+		if (now - asked[i].since < ASK_KEEP_MS)
+			asked[left++] = asked[i];
+	asked_n = left;
+	if (kid > 0)
+		return;
+	if (want && cur_if[0] && now >= next_try)
 		start_dump(now);
+	else if (now >= nets_next &&
+	         (asked_n || (nets_n && now - last_dump >= REFRESH_EVERY_MS)))
+		start_dump(now); /* a lookup waits, or the networks' lists are old */
+}
+
+/* the dump's pipe, for the main loop to wake on (-1: none in flight) */
+int netdns_fd(void)
+{
+	return kid > 0 ? kfd : -1;
 }
 
 /* status: ,"net":{...} inside the dns object */
@@ -460,7 +704,20 @@ void netdns_json(sbuf *o)
 	}
 	sb_puts(o, "],\"net_error\":\"");
 	sb_putsz(o, err);
-	sb_puts(o, "\"");
+	sb_puts(o, "\",\"nets\":[");
+	for (int i = 0, first = 1; g_pol.upstream_network && i < nets_n; i++) {
+		if (!nets[i].n)
+			continue;
+		sb_printf(o, "%s{\"netid\":%u,\"dns\":[", first ? "" : ",", nets[i].netid);
+		first = 0;
+		for (int j = 0; j < nets[i].n; j++) {
+			sb_puts(o, j ? ",\"" : "\"");
+			sb_putsz(o, nets[i].srv[j]);
+			sb_puts(o, "\"");
+		}
+		sb_puts(o, "]}");
+	}
+	sb_puts(o, "]");
 }
 
 /* tests: pretend the default network reported these servers */
@@ -469,4 +726,10 @@ void netdns_set_for_test(const char *iface, char srv[][64], int n)
 	snprintf(cur_if, sizeof cur_if, "%s", iface ? iface : "");
 	settled = 0;
 	set_net(srv, n);
+}
+
+/* tests: pretend a dump begun now listed these networks */
+void netdns_nets_for_test(const ng_net *nn, int n)
+{
+	nets_set(nn, n > NETS_MAX ? NETS_MAX : n, now_ms());
 }

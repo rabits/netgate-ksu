@@ -19,6 +19,16 @@
  * Every forwarded query is parked as a pending client entry until the
  * upstream answers, then all clients waiting for that name are answered,
  * each with its own id and its own learning.
+ *
+ * Which upstream: netd resolves per network and marks the resolver socket
+ * with the netId; egress records the mark with the uid. A lookup that names
+ * a network is answered by that network's own servers (netdns_of), through
+ * sockets marked like netd's so they leave by that network, and from a cache
+ * of its own. Answers never cross networks: a carrier's "no such name" for a
+ * local name, given to a lookup made on Wi-Fi, stays in netd's cache for
+ * Wi-Fi until the carrier's SOA lets it go. Lookups without a network
+ * (unmarked sockets), or on one without servers of its own, use the default
+ * list (ng_upstreams).
  */
 #include "ng.h"
 
@@ -43,6 +53,11 @@
 #define TXN_N     256
 #define PEND_N    256
 #define SO_COOKIE_OPT 57
+/* fwmark of the gate's socket for a network, next to the netId: explicitly
+ * selected, protected from VPN, system permission. What netd's resolver sets
+ * on its own sockets; satisfies the explicit-network rule of every network,
+ * also of those that ask for a permission (mobile data in the background). */
+#define NG_DNS_FWMARK 0xf0000u
 
 #define UP_RETRY_MS   1500
 #define UP_TRIES      3
@@ -55,6 +70,7 @@ enum { PS_FREE = 0, PS_PROMPT, PS_UPSTREAM, PS_HOLD };
 typedef struct {
 	char qname[192];
 	uint16_t qtype;
+	uint32_t net;           /* answered by this network's servers (0: default list) */
 	uint8_t *raw;
 	size_t rawlen;
 	long long stored_ms, expires_ms;
@@ -63,12 +79,13 @@ typedef struct {
 typedef struct {
 	int in_use;
 	uint16_t gid;
+	uint32_t net;           /* upstream group it is sent in (0: default list) */
 	char qname[192];
 	uint16_t qtype;
 	uint8_t q[QMAX];
 	size_t qlen;
 	long long sent_ms;
-	int srv, tries;
+	int srv, tries;         /* srv: index inside the group */
 } txn_e;
 
 typedef struct {
@@ -82,13 +99,16 @@ typedef struct {
 	char qname[192];
 	uint16_t qtype;
 	uint32_t uid;
+	uint32_t netid;         /* network the query came on (socket mark), 0 none */
+	uint32_t net;           /* upstream group that serves it (0: default list) */
+	int no_net;             /* its network's servers cannot be reached from here */
 	int verdict;
 	uint32_t rule_id;
 	uint32_t prompt_id;
 	long long created_ms;
 	long long arrived_ms;   /* query arrival (created_ms restarts upstream) */
 	int via;                /* VIZ_VIA_*: how it ended, for the network map */
-	int srv1;               /* upstream index + 1 that answered / timed out */
+	int srv1;               /* upstream slot + 1 that answered / timed out */
 } pend_e;
 
 typedef struct {
@@ -98,9 +118,21 @@ typedef struct {
 	socklen_t alen;
 } upstream_t;
 
+/* Upstream groups. grps[0]: the default list, unmarked sockets (they leave by
+ * the default network). grps[1..]: one network each, its own servers, sockets
+ * marked with its netId. A socket's slot (dns_upstream_fd) is
+ * group * NG_MAX_UPSTREAM + index. */
+typedef struct {
+	uint32_t netid;         /* groups > 0: the network, 0 = free */
+	int n;
+	long long used_ms;
+	upstream_t up[NG_MAX_UPSTREAM];
+} grp_t;
+
 static int g_fd4 = -1, g_fd6 = -1, g_tcp4 = -1, g_tcp6 = -1;
-static upstream_t g_up[NG_MAX_UPSTREAM];
-static int g_nup;
+static grp_t grps[1 + NG_DNS_NETS];
+#define g_up  (grps[0].up)
+#define g_nup (grps[0].n)
 static cache_e cache[CACHE_N];
 static txn_e txns[TXN_N];
 static pend_e pends[PEND_N];
@@ -138,6 +170,25 @@ static uint32_t uid_of_port_bpf(uint16_t port)
 	return NG_UID_NONE;
 }
 uint32_t (*dns_uid_of_port)(uint16_t port) = uid_of_port_bpf;
+
+/* the network netd resolves this lookup for: the netId in its socket's mark */
+static uint32_t netid_of_port_bpf(uint16_t port)
+{
+	struct ng_port_owner po;
+	uint32_t k = port;
+	if (bp_get("dns_port", &k, &po) == 0)
+		return po.mark & 0xffffu;
+	return 0;
+}
+uint32_t (*dns_netid_of_port)(uint16_t port) = netid_of_port_bpf;
+
+static int mark_socket(int fd, uint32_t netid)
+{
+	uint32_t mark = NG_DNS_FWMARK | netid;
+	return setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof mark);
+}
+/* test hook: the host tests may not set a mark */
+int (*dns_mark_socket)(int fd, uint32_t netid) = mark_socket;
 
 /* ---------- decision ---------- */
 int dns_decide(uint32_t uid, const char *qname, uint32_t *rule_id)
@@ -276,13 +327,19 @@ static void up_close(upstream_t *u)
 
 /* Unconnected socket + sendto: no route-time failure at open, no ICMP
  * error queue spinning epoll. Its cookie goes into the exempt map so the
- * sendmsg hook does not redirect gate->upstream back into the gate. */
-static int up_open(upstream_t *u)
+ * sendmsg hook does not redirect gate->upstream back into the gate.
+ * netid: the network it must leave by (0: wherever unmarked sockets go). */
+static int up_open(upstream_t *u, uint32_t netid)
 {
 	up_close(u);
 	int fd = socket(u->addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		return -1;
+	if (netid && dns_mark_socket(fd, netid) < 0) {
+		ng_log("dns: mark for network %u: %s", netid, strerror(errno));
+		close(fd);
+		return -1;
+	}
 	uint64_t ck = 0;
 	socklen_t cl = sizeof ck;
 	if (getsockopt(fd, SOL_SOCKET, SO_COOKIE_OPT, &ck, &cl) == 0 &&
@@ -304,16 +361,17 @@ int dns_gate_start(const char *bind4, int port)
 	const char (*ul)[64];
 	int un = ng_upstreams(&ul);
 	g_err[0] = 0;
-	g_nup = 0;
-	for (int i = 0; i < NG_MAX_UPSTREAM; i++)
-		g_up[i].fd = -1;
+	memset(grps, 0, sizeof grps);
+	for (int g = 0; g <= NG_DNS_NETS; g++)
+		for (int i = 0; i < NG_MAX_UPSTREAM; i++)
+			grps[g].up[i].fd = -1;
 	for (int i = 0; i < un; i++) {
 		upstream_t *u = &g_up[g_nup];
 		if (parse_addr(ul[i], &u->addr, &u->alen) < 0) {
 			ng_log("dns: bad upstream %s", ul[i]);
 			continue;
 		}
-		if (up_open(u) < 0) {
+		if (up_open(u, 0) < 0) {
 			ng_log("dns: upstream socket: %s", strerror(errno));
 			continue;
 		}
@@ -355,18 +413,17 @@ static int same_addr(const struct sockaddr_storage *a, const struct sockaddr_sto
 	return x->sin6_port == y->sin6_port && !memcmp(&x->sin6_addr, &y->sin6_addr, 16);
 }
 
-/* The effective upstream list changed: the policy's list was replaced
- * (import, reload, settings), or the default network's servers changed
- * while upstream_network is on (netdns.c).
- * Only the upstream sockets follow, and only when the list differs: the
- * gate keeps listening, lookups in flight are re-sent to the new servers
- * on the next tick, and the answer cache is dropped (another resolver may
- * answer differently, e.g. split-horizon names). Returns 1 if changed. */
-int dns_upstream_sync(void)
+static void cache_drop(uint32_t net);
+static void pend_fail(pend_e *p);
+
+/* A group follows its server list. Only its sockets move, and only when the
+ * list differs: lookups in flight are re-sent to the new servers on the next
+ * tick, and the group's answer cache is dropped (another resolver may answer
+ * differently, e.g. split-horizon names). Returns 1 if changed. */
+static int grp_sync(grp_t *g, const char (*ul)[64], int un)
 {
 	upstream_t nu[NG_MAX_UPSTREAM];
-	const char (*ul)[64];
-	int un = ng_upstreams(&ul);
+	uint32_t net = g == &grps[0] ? 0 : g->netid;
 	int n = 0;
 	memset(nu, 0, sizeof nu);
 	for (int i = 0; i < un && n < NG_MAX_UPSTREAM; i++) {
@@ -376,61 +433,172 @@ int dns_upstream_sync(void)
 		}
 		n++;
 	}
-	int same = n == g_nup;
+	int same = n == g->n;
 	for (int i = 0; same && i < n; i++)
-		same = same_addr(&nu[i].addr, &g_up[i].addr);
+		same = same_addr(&nu[i].addr, &g->up[i].addr);
 	if (same)
 		return 0;
 
-	for (int i = 0; i < g_nup; i++)
-		up_close(&g_up[i]);
-	g_nup = 0;
+	for (int i = 0; i < g->n; i++)
+		up_close(&g->up[i]);
+	g->n = 0;
 	for (int i = 0; i < n; i++) {
-		upstream_t *u = &g_up[g_nup];
+		upstream_t *u = &g->up[g->n];
 		*u = nu[i];
 		u->fd = -1;
-		if (up_open(u) < 0) {
+		if (up_open(u, net) < 0) {
 			ng_log("dns: upstream socket: %s", strerror(errno));
 			continue;
 		}
-		g_nup++;
+		g->n++;
 	}
-	for (int i = 0; i < CACHE_N; i++) {
-		free(cache[i].raw);
-		memset(&cache[i], 0, sizeof cache[i]);
-	}
+	cache_drop(net);
 	for (int i = 0; i < TXN_N; i++)
-		if (txns[i].in_use) {
-			txns[i].srv = g_nup ? txns[i].srv % g_nup : 0;
+		if (txns[i].in_use && txns[i].net == net) {
+			txns[i].srv = g->n ? txns[i].srv % g->n : 0;
 			txns[i].sent_ms = 0;          /* re-send on the next tick */
 			if (txns[i].tries > 1)
 				txns[i].tries--;
 		}
+	g_gen++;
+	return 1;
+}
+
+/* The effective default list changed: the policy's list was replaced
+ * (import, reload, settings), or the default network's servers changed
+ * while upstream_network is on (netdns.c). The gate keeps listening.
+ * Returns 1 if changed. */
+int dns_upstream_sync(void)
+{
+	const char (*ul)[64];
+	int un = ng_upstreams(&ul);
+	if (!grp_sync(&grps[0], ul, un))
+		return 0;
 	if (g_nup)
 		g_err[0] = 0;
 	else
 		snprintf(g_err, sizeof g_err, "no usable upstream DNS configured");
-	g_gen++;
 	ng_log("dns: upstream servers changed (%d usable)", g_nup);
 	return 1;
 }
 
-int dns_upstream_fd(int i) { return i >= 0 && i < g_nup ? g_up[i].fd : -1; }
+/* ---------- the networks' own groups ---------- */
+static grp_t *grp_of(uint32_t net)
+{
+	if (!net)
+		return &grps[0];
+	for (int g = 1; g <= NG_DNS_NETS; g++)
+		if (grps[g].netid == net)
+			return &grps[g];
+	return NULL;
+}
+
+static int grp_slot(const grp_t *g, int i)
+{
+	return (int)(g - grps) * NG_MAX_UPSTREAM + i;
+}
+
+/* the network is gone (or the gate needs the place): its lookups in flight
+ * fail, as they would at netd when its network goes away */
+static void grp_close(grp_t *g)
+{
+	uint32_t net = g->netid;
+	for (int i = 0; i < g->n; i++)
+		up_close(&g->up[i]);
+	g->n = 0;
+	g->netid = 0;
+	cache_drop(net);
+	for (int i = 0; i < TXN_N; i++)
+		if (txns[i].in_use && txns[i].net == net)
+			txns[i].in_use = 0;
+	for (int i = 0; i < PEND_N; i++)
+		if (pends[i].state == PS_UPSTREAM && pends[i].net == net)
+			pend_fail(&pends[i]);
+	g_gen++;
+}
+
+/* the group of a network whose servers are `ul`: the one it has, or a new
+ * one in a free place, or in that of the network unused the longest */
+static grp_t *grp_get(uint32_t netid, const char (*ul)[64], int un)
+{
+	grp_t *g = grp_of(netid);
+	if (!g) {
+		grp_t *old = &grps[1];
+		for (int k = 1; k <= NG_DNS_NETS && !g; k++) {
+			if (!grps[k].netid)
+				g = &grps[k];
+			else if (grps[k].used_ms < old->used_ms)
+				old = &grps[k];
+		}
+		if (!g) {
+			grp_close(old);
+			g = old;
+		}
+		for (int i = 0; i < NG_MAX_UPSTREAM; i++)
+			g->up[i].fd = -1;
+		g->n = 0;
+		g->netid = netid;
+		grp_sync(g, ul, un);
+		ng_log("dns: network %u: %d own server(s)", netid, g->n);
+	}
+	if (!g->n) {
+		grp_close(g);
+		return NULL;
+	}
+	g->used_ms = now_ms();
+	return g;
+}
+
+/* netdns.c read the networks' servers again: groups follow, those of
+ * networks that are gone (or lost their servers) close */
+void dns_nets_sync(void)
+{
+	for (int k = 1; k <= NG_DNS_NETS; k++) {
+		grp_t *g = &grps[k];
+		if (!g->netid)
+			continue;
+		const char (*ul)[64];
+		int un = netdns_net(g->netid, &ul);
+		if (un > 0 && grp_sync(g, ul, un))
+			ng_log("dns: network %u servers changed (%d usable)", g->netid, g->n);
+		if (!un || !g->n)
+			grp_close(g);
+	}
+}
+
+/* slot -> its socket, NULL when the place is empty */
+static upstream_t *up_at(int slot)
+{
+	if (slot < 0 || slot >= NG_UP_SLOTS)
+		return NULL;
+	grp_t *g = &grps[slot / NG_MAX_UPSTREAM];
+	int i = slot % NG_MAX_UPSTREAM;
+	return i < g->n ? &g->up[i] : NULL;
+}
+
+int dns_upstream_fd(int i)
+{
+	upstream_t *u = up_at(i);
+	return u ? u->fd : -1;
+}
 
 int dns_upstream_of_cookie(uint64_t cookie)
 {
-	for (int i = 0; i < g_nup; i++)
-		if (g_up[i].fd >= 0 && cookie && g_up[i].cookie == cookie)
+	for (int i = 0; cookie && i < NG_UP_SLOTS; i++) {
+		upstream_t *u = up_at(i);
+		if (u && u->fd >= 0 && u->cookie == cookie)
 			return i;
+	}
 	return -1;
 }
 
 static void up_name(int idx, char *out, size_t n)
 {
 	out[0] = 0;
-	if (idx < 0 || idx >= g_nup)
+	upstream_t *u = up_at(idx);
+	if (!u)
 		return;
-	const struct sockaddr_storage *a = &g_up[idx].addr;
+	const struct sockaddr_storage *a = &u->addr;
 	char ip[INET6_ADDRSTRLEN] = "";
 	int port;
 	if (a->ss_family == AF_INET) {
@@ -458,9 +626,12 @@ static void pend_free(pend_e *p)
 
 void dns_gate_stop(void)
 {
-	for (int i = 0; i < g_nup; i++)
-		up_close(&g_up[i]);
-	g_nup = 0;
+	for (int g = 0; g <= NG_DNS_NETS; g++) {
+		for (int i = 0; i < grps[g].n; i++)
+			up_close(&grps[g].up[i]);
+		grps[g].n = 0;
+		grps[g].netid = 0;
+	}
 	for (int i = 0; i < PEND_N; i++)
 		if (pends[i].state)
 			pend_free(&pends[i]);
@@ -721,6 +892,13 @@ static void reply_rcode(pend_e *p, uint8_t rcode)
 	send_client(p, buf, bl);
 }
 
+/* SERVFAIL: the client asks again, nothing on the way keeps the answer */
+static void pend_fail(pend_e *p)
+{
+	reply_rcode(p, 2);
+	pend_free(p);
+}
+
 /* answer a client from an upstream/cached message, learning per verdict */
 static void answer_client(pend_e *p, const uint8_t *raw, size_t rawlen,
                           uint32_t age_s)
@@ -750,18 +928,28 @@ static void answer_client(pend_e *p, const uint8_t *raw, size_t rawlen,
 }
 
 /* ---------- cache ---------- */
-static cache_e *cache_find(const char *qname, uint16_t qtype)
+static cache_e *cache_find(uint32_t net, const char *qname, uint16_t qtype)
 {
 	long long now = now_ms();
 	for (int i = 0; i < CACHE_N; i++)
-		if (cache[i].rawlen && cache[i].expires_ms > now &&
+		if (cache[i].rawlen && cache[i].expires_ms > now && cache[i].net == net &&
 		    cache[i].qtype == qtype && !strcmp(cache[i].qname, qname))
 			return &cache[i];
 	return NULL;
 }
 
-static void cache_store(const char *qname, uint16_t qtype, const uint8_t *raw,
-                        size_t len)
+/* forget what one upstream group answered */
+static void cache_drop(uint32_t net)
+{
+	for (int i = 0; i < CACHE_N; i++)
+		if (cache[i].net == net) {
+			free(cache[i].raw);
+			memset(&cache[i], 0, sizeof cache[i]);
+		}
+}
+
+static void cache_store(uint32_t net, const char *qname, uint16_t qtype,
+                        const uint8_t *raw, size_t len)
 {
 	if (len < 12)
 		return;
@@ -783,7 +971,7 @@ static void cache_store(const char *qname, uint16_t qtype, const uint8_t *raw,
 	long long now = now_ms();
 	cache_e *c = NULL, *oldest = &cache[0];
 	for (int i = 0; i < CACHE_N; i++) {
-		if (cache[i].rawlen && cache[i].qtype == qtype &&
+		if (cache[i].rawlen && cache[i].net == net && cache[i].qtype == qtype &&
 		    !strcmp(cache[i].qname, qname)) {
 			c = &cache[i];
 			break;
@@ -800,6 +988,7 @@ static void cache_store(const char *qname, uint16_t qtype, const uint8_t *raw,
 	c->rawlen = len;
 	snprintf(c->qname, sizeof c->qname, "%s", qname);
 	c->qtype = qtype;
+	c->net = net;
 	c->stored_ms = now;
 	c->expires_ms = now + mt * 1000;
 }
@@ -807,13 +996,15 @@ static void cache_store(const char *qname, uint16_t qtype, const uint8_t *raw,
 /* ---------- upstream ---------- */
 static int up_send(txn_e *t)
 {
-	for (int k = 0; k < g_nup; k++) {
-		upstream_t *u = &g_up[(t->srv + k) % g_nup];
-		if (u->fd < 0 && up_open(u) < 0)
+	grp_t *g = grp_of(t->net);
+	int n = g ? g->n : 0;
+	for (int k = 0; k < n; k++) {
+		upstream_t *u = &g->up[(t->srv + k) % n];
+		if (u->fd < 0 && up_open(u, t->net) < 0)
 			continue;
 		if (sendto(u->fd, t->q, t->qlen, MSG_DONTWAIT, (void *)&u->addr,
 		           u->alen) == (ssize_t)t->qlen) {
-			t->srv = (t->srv + k) % g_nup;
+			t->srv = (t->srv + k) % n;
 			t->sent_ms = now_ms();
 			st.upstream_sent++;
 			return 0;
@@ -823,40 +1014,73 @@ static int up_send(txn_e *t)
 	return -1;
 }
 
-static void start_upstream(pend_e *p)
+/* 0: in flight (or failed for good and answered); -1: nothing in the
+ * lookup's own network could be sent to */
+static int start_upstream(pend_e *p)
 {
 	for (int i = 0; i < TXN_N; i++)
-		if (txns[i].in_use && txns[i].qtype == p->qtype &&
+		if (txns[i].in_use && txns[i].net == p->net && txns[i].qtype == p->qtype &&
 		    !strcmp(txns[i].qname, p->qname))
-			return; /* already in flight: the answer serves us too */
+			return 0; /* already in flight: the answer serves us too */
 	txn_e *t = NULL;
 	for (int i = 0; i < TXN_N && !t; i++)
 		if (!txns[i].in_use)
 			t = &txns[i];
 	if (!t) {
-		reply_rcode(p, 2);
-		pend_free(p);
-		return;
+		pend_fail(p);
+		return 0;
 	}
+	grp_t *g = grp_of(p->net);
 	memset(t, 0, sizeof *t);
 	t->in_use = 1;
 	t->gid = ++next_gid;
+	t->net = p->net;
 	snprintf(t->qname, sizeof t->qname, "%s", p->qname);
 	t->qtype = p->qtype;
 	memcpy(t->q, p->q, p->qlen);
 	t->qlen = p->qlen;
 	t->q[0] = (uint8_t)(t->gid >> 8);
 	t->q[1] = (uint8_t)t->gid;
-	t->srv = (int)(p->uid % (unsigned)(g_nup ? g_nup : 1));
+	t->srv = (int)(p->uid % (unsigned)(g && g->n ? g->n : 1));
 	t->tries = 1;
-	up_send(t);
+	if (up_send(t) < 0 && p->net) {
+		t->in_use = 0;
+		return -1;
+	}
+	return 0;
 }
 
-/* serve from cache, or park for the upstream answer; hold: a new network's
- * servers may be waited for */
-static void resolve(pend_e *p, int hold)
+static void hold(pend_e *p)
 {
-	cache_e *c = cache_find(p->qname, p->qtype);
+	if (p->state == PS_HOLD)
+		return; /* still waiting: HOLD_MS counts from the first time */
+	st.held++;
+	p->state = PS_HOLD;
+	p->created_ms = now_ms();
+}
+
+/* Serve from cache, or park for the upstream answer. A lookup that names its
+ * network gets that network's servers and cache; one that does not, or whose
+ * network has no servers of its own, the default list. may_hold: servers that
+ * are still being looked up may be waited for. */
+static void resolve(pend_e *p, int may_hold)
+{
+	grp_t *g = &grps[0];
+	if (p->netid && !p->no_net) {
+		const char (*ul)[64];
+		int pending = 0;
+		int un = netdns_of(p->netid, p->arrived_ms, &ul, &pending);
+		if (un > 0) {
+			grp_t *own = grp_get(p->netid, ul, un);
+			if (own)
+				g = own;
+		} else if (pending && may_hold) {
+			hold(p);
+			return;
+		}
+	}
+	p->net = g == &grps[0] ? 0 : g->netid;
+	cache_e *c = cache_find(p->net, p->qname, p->qtype);
 	if (c) {
 		st.cache_hits++;
 		p->via = VIZ_VIA_CACHE;
@@ -865,44 +1089,49 @@ static void resolve(pend_e *p, int hold)
 		pend_free(p);
 		return;
 	}
-	if (hold && netdns_pending()) {
-		st.held++;
-		p->state = PS_HOLD;
-		p->created_ms = now_ms();
+	if (!p->net && may_hold && netdns_pending()) {
+		hold(p);
 		return;
 	}
-	if (!g_nup) {
-		reply_rcode(p, 2);
-		pend_free(p);
+	if (!g->n) {
+		pend_fail(p);
 		return;
 	}
 	p->state = PS_UPSTREAM;
 	p->created_ms = now_ms();
-	start_upstream(p);
+	if (start_upstream(p) < 0) {
+		/* No route to its network's servers from the gate's sockets (a
+		 * VPN's are routed for the VPN's apps only): the default list
+		 * answers, as it did before lookups carried their network. */
+		p->no_net = 1;
+		resolve(p, may_hold);
+	}
 }
 
 void dns_upstream_readable(int idx)
 {
-	if (idx < 0 || idx >= g_nup || g_up[idx].fd < 0)
+	upstream_t *up = up_at(idx);
+	if (!up || up->fd < 0)
 		return;
+	uint32_t net = idx < NG_MAX_UPSTREAM ? 0 : grps[idx / NG_MAX_UPSTREAM].netid;
 	for (int burst = 0; burst < 64; burst++) {
 		uint8_t buf[DNS_BUF];
 		struct sockaddr_storage from;
 		socklen_t fl = sizeof from;
-		ssize_t n = recvfrom(g_up[idx].fd, buf, sizeof buf, 0, (void *)&from, &fl);
+		ssize_t n = recvfrom(up->fd, buf, sizeof buf, 0, (void *)&from, &fl);
 		if (n < 0)
 			return;
 		if (n < 12)
 			continue;
 		/* replies only from the configured server */
-		if (from.ss_family != g_up[idx].addr.ss_family)
+		if (from.ss_family != up->addr.ss_family)
 			continue;
 		if (from.ss_family == AF_INET) {
-			struct sockaddr_in *a = (void *)&from, *b = (void *)&g_up[idx].addr;
+			struct sockaddr_in *a = (void *)&from, *b = (void *)&up->addr;
 			if (a->sin_addr.s_addr != b->sin_addr.s_addr || a->sin_port != b->sin_port)
 				continue;
 		} else {
-			struct sockaddr_in6 *a = (void *)&from, *b = (void *)&g_up[idx].addr;
+			struct sockaddr_in6 *a = (void *)&from, *b = (void *)&up->addr;
 			if (memcmp(&a->sin6_addr, &b->sin6_addr, 16) || a->sin6_port != b->sin6_port)
 				continue;
 		}
@@ -913,7 +1142,7 @@ void dns_upstream_readable(int idx)
 			continue;
 		txn_e *t = NULL;
 		for (int i = 0; i < TXN_N; i++)
-			if (txns[i].in_use && txns[i].gid == gid &&
+			if (txns[i].in_use && txns[i].gid == gid && txns[i].net == net &&
 			    txns[i].qtype == qtype && !strcmp(txns[i].qname, qname)) {
 				t = &txns[i];
 				break;
@@ -924,12 +1153,12 @@ void dns_upstream_readable(int idx)
 		/* "No such name" from the fallback while the network's own servers
 		 * are not known: they may have it. SERVFAIL makes the app ask again,
 		 * and no cache on the way keeps it. */
-		int unsure = (buf[3] & 0x0f) == 3 && netdns_pending();
+		int unsure = !net && (buf[3] & 0x0f) == 3 && netdns_pending();
 		if (!unsure)
-			cache_store(qname, qtype, buf, (size_t)n);
+			cache_store(net, qname, qtype, buf, (size_t)n);
 		for (int i = 0; i < PEND_N; i++) {
 			pend_e *p = &pends[i];
-			if (p->state != PS_UPSTREAM || p->qtype != qtype ||
+			if (p->state != PS_UPSTREAM || p->net != net || p->qtype != qtype ||
 			    strcmp(p->qname, qname))
 				continue;
 			p->via = VIZ_VIA_UPSTREAM;
@@ -960,8 +1189,9 @@ static pend_e *pend_alloc(void)
 }
 
 /* takes ownership of tcp fds */
-static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid, int fd,
-                         int tcp, const struct sockaddr *to, socklen_t tl)
+static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid,
+                         uint32_t netid, int fd, int tcp,
+                         const struct sockaddr *to, socklen_t tl)
 {
 	char qname[192];
 	uint16_t qtype;
@@ -988,6 +1218,7 @@ static void handle_query(const uint8_t *q, size_t qlen, uint32_t uid, int fd,
 	snprintf(p->qname, sizeof p->qname, "%s", qname);
 	p->qtype = qtype;
 	p->uid = uid;
+	p->netid = netid;
 	p->created_ms = now_ms();
 	p->arrived_ms = p->created_ms;
 	p->via = VIZ_VIA_FAIL;
@@ -1038,8 +1269,8 @@ void dns_gate_handle_udp(int fd, int fam)
 		uint16_t sp = ntohs(from.ss_family == AF_INET ?
 		                    ((struct sockaddr_in *)&from)->sin_port :
 		                    ((struct sockaddr_in6 *)&from)->sin6_port);
-		handle_query(buf, (size_t)n, dns_uid_of_port(sp), fd, 0,
-		             (void *)&from, fl);
+		handle_query(buf, (size_t)n, dns_uid_of_port(sp), dns_netid_of_port(sp),
+		             fd, 0, (void *)&from, fl);
 	}
 }
 
@@ -1075,7 +1306,7 @@ void dns_gate_handle_tcp(int lfd)
 	uint16_t sp = ntohs(from.ss_family == AF_INET ?
 	                    ((struct sockaddr_in *)&from)->sin_port :
 	                    ((struct sockaddr_in6 *)&from)->sin6_port);
-	handle_query(q, want, dns_uid_of_port(sp), c, 1, NULL, 0);
+	handle_query(q, want, dns_uid_of_port(sp), dns_netid_of_port(sp), c, 1, NULL, 0);
 	return;
 drop:
 	close(c);
@@ -1115,9 +1346,10 @@ void dns_tick(void)
 		txn_e *t = &txns[i];
 		if (!t->in_use || now - t->sent_ms < UP_RETRY_MS)
 			continue;
-		if (t->tries < UP_TRIES && g_nup) {
+		grp_t *g = grp_of(t->net);
+		if (t->tries < UP_TRIES && g && g->n) {
 			t->tries++;
-			t->srv = (t->srv + 1) % g_nup;
+			t->srv = (t->srv + 1) % g->n;
 			up_send(t);
 			continue;
 		}
@@ -1125,10 +1357,10 @@ void dns_tick(void)
 		t->in_use = 0;
 		for (int k = 0; k < PEND_N; k++) {
 			pend_e *p = &pends[k];
-			if (p->state == PS_UPSTREAM && p->qtype == t->qtype &&
+			if (p->state == PS_UPSTREAM && p->net == t->net && p->qtype == t->qtype &&
 			    !strcmp(p->qname, t->qname)) {
 				p->via = VIZ_VIA_TIMEOUT;
-				p->srv1 = t->srv + 1;
+				p->srv1 = g ? grp_slot(g, t->srv) + 1 : 0;
 				reply_rcode(p, 2);
 				pend_free(p);
 			}
@@ -1146,8 +1378,8 @@ void dns_tick(void)
 			p->via = VIZ_VIA_POLICY;
 			reply_rcode(p, 5); /* prompt vanished */
 			pend_free(p);
-		} else if (p->state == PS_HOLD && (age > HOLD_MS || !netdns_pending())) {
-			resolve(p, 0);
+		} else if (p->state == PS_HOLD) {
+			resolve(p, age <= HOLD_MS); /* goes on as soon as nothing is waited for */
 		}
 	}
 	prompts_expire(g_pol.prompt_timeout_ms, g_pol.on_timeout_allow);

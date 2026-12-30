@@ -33,7 +33,7 @@ app connect/sendto/recvfrom/egress
   │                                  asked as source (dnsnat)         [BPF #1]
   ├─ cgroup/egress                   per-packet decision by SOCKET uid,
   │                                  mark 0x4Exxxxxx on allow, DNS
-  │                                  src-port→uid attribution, events
+  │                                  src-port→uid+netId attribution, events
   │                                  for mid-stream drops; bytes sent/
   │                                  dropped per flow while the map
   │                                  records                          [BPF #2]
@@ -461,6 +461,29 @@ network has no servers yet, and every 5 min. The `upstream_dns` list is
 used when the box is off and as the fallback for a network without servers
 of its own. Status → `dns.source`, `dns.active`, `dns.net_iface` show what
 is in use.
+
+**Every lookup is answered by its own network.** netd resolves per network
+(Wi-Fi, mobile data, IMS each have a netId, their own servers and their own
+cache) and marks each resolver socket with the netId. The egress hook stores
+that mark next to the uid (`dns_port`), and the gate forwards the lookup to
+the servers `dumpsys dnsresolver` lists for that netId, through upstream
+sockets marked the way netd marks its own (`0xf0000 | netId`), so they leave
+by that network whatever the default route says. Answers are cached per
+network. The default network above only serves lookups that name none
+(unmarked sockets), networks without servers of their own, and networks
+whose servers the gate's sockets have no route to (a VPN's). Status →
+`dns.nets` lists the networks and their servers.
+
+The route probe alone is not enough (it was all the gate had at first, and
+that was a bug): it is a poll, so for up to 2 s after Wi-Fi came back the
+gate still took mobile data for the network in use (it was also seen to name
+a mobile network for a few seconds while lookups were still made on Wi-Fi).
+A lookup made on Wi-Fi in that time got the carrier's answer, also from the
+gate's cache: "no such name" for a name of the home network (`ha.lan`). netd
+kept it in Wi-Fi's cache for as long as the carrier's SOA said, and no app
+asked the gate again until then; the address was not opened either, since
+host rules open what a lookup answers. Only a new Wi-Fi netId (Wi-Fi off and
+on with mobile data off) cleared it.
 
 While the servers of a new network are being looked up (well under a second
 as a rule), lookups are held, 4 s at most (`dns.held` counts them). The

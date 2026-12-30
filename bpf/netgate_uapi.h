@@ -134,8 +134,13 @@ struct ng_event {
 	char  comm[16];
 };
 
+/* dns_port value. `mark` sits where the padding was: the value keeps its
+ * size, so either side may be older than the other (an old object leaves
+ * it 0, which the gate reads as "no network known"). */
 struct ng_port_owner {
 	uint32_t uid;
+	uint32_t mark;    /* the socket's fwmark; netd puts the netId it resolves
+	                   * for in the low 16 bits (0: unmarked socket) */
 	uint64_t ts_ns;
 };
 
